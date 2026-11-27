@@ -1,63 +1,206 @@
-# IssuePilot — autonomous GitHub issue-fixing agents (prototype)
+# IssuePilot
 
-Connects to your GitHub account, finds open issues in reputed repos that match **your** background,
-fixes them with Groq openai/gpt-oss-20b, opens PRs, and keeps talking to reviewers (reply + re-fix + push).
-Many agents run in parallel (one agent = one issue, end to end).
+IssuePilot is a Python command-line agent that discovers GitHub issues, proposes focused fixes, creates pull requests,
+and processes reviewer feedback. It uses GitHub APIs to inspect and modify repositories; it does **not** clone or
+checkout target repositories.
+
+IssuePilot is a prototype, not an unattended production service. In remote mode it performs lightweight syntax checks
+on supported file types, but does not run repository tests. Pull request CI and a responsible human review are
+expected to validate every change.
 
 ## Architecture
 
-```
-            ┌────────────── Orchestrator (asyncio, N workers) ──────────────┐
- profile ─► │ discovery ─► claim (SQLite lock) ─► agent × N in parallel      │
-            └───────────────────────────────────────────────────────────────┘
- agent:  clone ► analyze repo (brief) ► locate files (keywords+grep+LLM) ► patch (JSON search/replace)
-         ► apply ► validate (syntax / optional repo tests) ► retry with error feedback (≤3)
-         ► commit ► fork ► push ► PR (template-aware, AI-disclosed)
- review loop (start of every cycle): new review/inline/comment on our PRs ► triage (fix | reply | ignore)
-         ► fix → commit → push → comment   (max 5 rounds per PR)
-```
-
-| Concern | Choice | Why |
-|---|---|---|
-| Language | Python 3.11+ asyncio | I/O-bound fan-out, great GitHub/LLM libs |
-| LLM | Groq `openai/gpt-oss-20b` (configurable) | fast + cheap; JSON mode |
-| GitHub | raw REST via httpx | no heavy SDK, easy rate-limit control |
-| State | SQLite | atomic claims prevent two agents taking one issue; survives restarts |
-| Edits | JSON search/replace + fuzzy fallback | far more reliable than diffs for small models |
-| Isolation | git clone per issue, Docker image | tests of untrusted repos stay off your machine |
-
-## Quick start
-
-```bash
-cp .env.example .env        # add GITHUB_TOKEN + GROQ_API_KEY
-pip install -r requirements.txt
-pytest -q                   # offline sanity tests (no network)
-
-python -m issuepilot discover          # see what it would pick (no changes)
-python -m issuepilot fix OWNER/REPO 123   # DRY RUN on one issue -> workspace/patches/*.diff
+```mermaid
+flowchart TD
+    Operator[Operator / CLI] --> Settings[Settings and profile]
+    Settings --> Orchestrator[Async orchestrator]
+    Settings --> Store[(SQLite task and feedback state)]
+    Orchestrator --> Discovery[Issue discovery]
+    Discovery --> GitHub[GitHub REST API]
+    Discovery --> LLM[Groq LLM API]
+    Orchestrator --> Workers[Bounded issue workers]
+    Workers --> Store
+    Workers --> GitHub
+    Workers --> Fixer[Remote analysis and patcher]
+    Fixer --> GitHub
+    Fixer --> LLM
+    Fixer --> Checks[In-memory syntax checks]
+    Checks --> Decision{DRY_RUN?}
+    Decision -- Yes --> Diff[Save patch under workspace/patches]
+    Decision -- No --> GitData[GitHub Git Data API]
+    GitData --> Fork[User fork branch and commit]
+    Fork --> PR[Pull request]
+    PR --> CI[Repository pull request CI]
+    PR --> ReviewLoop[Polling review loop]
+    ReviewLoop --> Store
+    ReviewLoop --> GitHub
+    ReviewLoop --> LLM
+    ReviewLoop --> GitData
 ```
 
-**Test in this order** (important):
-1. Create a throwaway repo under your own account, open 3–5 small issues (typo, small bug, missing validation).
-   Run `python -m issuepilot fix you/sandbox 1` with `DRY_RUN=true`, read the `.diff`.
-2. Set `DRY_RUN=false`, point it at the sandbox (fork it from a second account or just use `seed_repos`), confirm
-   PR creation, then leave a review comment and run `python -m issuepilot reviews` to watch it respond and push a fix.
-3. Only then run `python -m issuepilot cycle` against real repos, with `MAX_PRS_PER_DAY=1–3`.
+### Main components
 
-Commands: `discover`, `fix REPO N`, `cycle`, `run --interval 30`, `reviews`, `status`.
+| Component | Responsibility |
+|---|---|
+| CLI and settings | Loads environment variables and [profile.yaml](./profile.yaml); exposes the commands below. |
+| Discovery | Searches repositories and open issues, checks contribution-policy documents, and ranks issues against the profile. |
+| Orchestrator | Runs one issue per worker, enforces the configured PR cap, coordinates review and discovery cycles, and records outcomes. |
+| GitHub client | Uses GitHub REST and Git Data APIs for search, file reads, refs, commits, forks, pull requests, and comments. |
+| Fixer | Builds a repository brief, searches for candidate files, asks the LLM for a JSON patch, applies it in memory, and performs supported syntax checks. |
+| SQLite store | Tracks issue claims, task status, PR metadata, review rounds, and feedback already processed. |
+| Review processor | Polls open PRs, triages new feedback, and can prepare a remote follow-up commit or a text response. |
+| Groq client | Sends discovery, patch, PR-description, and review-triage requests to the configured model. |
 
-Docker: `docker build -t issuepilot . && docker run --env-file .env -v $PWD/workspace:/app/workspace issuepilot cycle`
+### Issue-to-PR flow
 
-## Guardrails built in (keep them)
-- `DRY_RUN=true` by default; daily PR cap; one agent per issue (DB claim); skips issues with assignees/linked PRs.
-- Skips repos whose CONTRIBUTING/README appear to restrict AI-generated contributions.
-- PRs carry an AI-assistance disclosure and name you as the responsible human. **Review diffs before going live**;
-  maintainers of reputed projects close low-quality bot PRs and repeat offenders get blocked.
-- Token only ever used in push URLs (never logged).
+```mermaid
+sequenceDiagram
+    actor User
+    participant CLI
+    participant Agent as Orchestrator / agent
+    participant DB as SQLite
+    participant GH as GitHub API
+    participant LLM as Groq
+    participant CI as Repository CI
 
-## Known limits / next steps
-- Llama 3.1 8B is weak at multi-file changes: expect it to skip many issues ("gave up") — that is by design.
-  Upgrade path: set `GROQ_MODEL` to a larger Groq model, or add a planner/critic LLM pass.
-- Groq free-tier TPM limits: lower `WORKERS` / `MAX_CONTEXT_CHARS` if you see 429 sleeps.
-- Review loop is polling-based; swap to a GitHub webhook (FastAPI) for instant response.
-- Add: CI-failure auto-fix (read check-run logs), embeddings repo index for large repos, dashboard UI.
+    User->>CLI: fix OWNER/REPO ISSUE
+    CLI->>GH: Read issue and repository default branch
+    CLI->>DB: Claim issue (unique repo + issue)
+    Agent->>GH: Read contributing docs, root tree, and code-search results
+    Agent->>LLM: Request brief, relevant files, and patch JSON
+    Agent->>GH: Fetch only selected file contents
+    Agent->>LLM: Propose edits using fetched content
+    Agent->>Agent: Apply edits in memory; syntax-check supported files
+    alt DRY_RUN=true
+        Agent->>DB: Record dry_run_done
+        Agent->>User: Save unified diff under workspace/patches
+    else DRY_RUN=false
+        Agent->>GH: Ensure fork; create blobs, tree, commit, and branch
+        Agent->>GH: Open pull request with AI disclosure
+        Agent->>DB: Record PR URL, branch, and status
+        GH->>CI: Run repository-configured pull request checks
+    end
+```
+
+### Review-feedback flow
+
+At the start of each `cycle`, IssuePilot checks known open PRs:
+
+1. Fetches reviews, inline comments, and conversation comments.
+2. Uses the SQLite `seen` table to ignore feedback items already processed.
+3. Asks the LLM to classify new feedback as `fix`, `reply`, or `ignore`.
+4. For `fix`, fetches the PR's changed files and head commit, generates a patch, then updates the fork branch through the Git Data API.
+5. For `reply`, posts the proposed response. For `ignore`, records the feedback as seen.
+6. Stops automatic code-update rounds at `MAX_REVIEW_ROUNDS`.
+
+The review process is polling-based. It does not currently consume webhooks or monitor CI failures.
+
+## Remote repository model
+
+IssuePilot does not run `git clone`, `git checkout`, or repository test commands. It:
+
+1. Searches code through GitHub's code-search endpoint.
+2. Fetches only selected file contents into memory.
+3. Creates Git blobs, a tree, and a commit through GitHub's Git Data API.
+4. Creates a branch on a fork and opens a pull request.
+
+`WORKSPACE` is used for local dry-run diffs, not repository clones. Remote validation consists of Python syntax, JSON,
+and YAML checks on changed content. Other checks and the repository's full test suite are left to PR CI.
+
+## Setup
+
+Requirements: Python 3.11+, a GitHub token, and a Groq API key.
+
+In PowerShell:
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m pytest -q
+```
+
+Set `GITHUB_TOKEN` and `GROQ_API_KEY` in `.env`. The token needs permission to read the target repository and to create
+commits on a fork and open pull requests. Keep `.env` private and never commit credentials.
+
+IssuePilot also reads developer skills, topics, repository seeds, labels, and blocklists from [profile.yaml](./profile.yaml).
+
+## Commands
+
+| Command | Behavior |
+|---|---|
+| `python -m issuepilot discover` | Search and rank issues. Read-only; does not create patches or PRs. |
+| `python -m issuepilot fix OWNER/REPO 123` | Work on one issue. Writes a local diff in dry-run mode or creates a PR in live mode. |
+| `python -m issuepilot cycle` | Process PR feedback, discover issues, and run agents for fresh candidates. |
+| `python -m issuepilot run --interval 30` | Repeat cycles, sleeping the specified number of minutes between cycles. |
+| `python -m issuepilot reviews` | Process reviewer feedback on tracked open PRs once. |
+| `python -m issuepilot status` | Show task state and any recorded PR URL. |
+
+### Safe operating sequence
+
+1. Start with `DRY_RUN=true` and run `python -m issuepilot fix OWNER/REPO 123`.
+2. Inspect the generated diff under `workspace/patches`.
+3. Only when ready to create a real remote branch and PR, set `DRY_RUN=false` and run `fix` on a fresh issue.
+4. Check `python -m issuepilot status` for the resulting PR URL, then monitor that PR's CI and human review.
+5. Use `cycle` or `run` only after verifying single-issue behavior; those commands can act on discovered issues automatically.
+
+`discover` is always read-only. The `[mode]` banner reflects the configured mode for commands that can perform work.
+
+## Configuration
+
+Environment variables are loaded from `.env`. Defaults are defined in [config.py](./issuepilot/config.py); the profile
+defaults are in [profile.yaml](./profile.yaml).
+
+| Variable | Default | Description |
+|---|---:|---|
+| `GITHUB_TOKEN` | — | GitHub API authentication. Required except for `status`. |
+| `GROQ_API_KEY` | — | Groq API authentication. Required except for `status`. |
+| `GROQ_MODEL` | `llama-3.1-8b-instant` | Model used for discovery and agent decisions. |
+| `DRY_RUN` | `true` | When true, save a diff without creating a fork branch or PR. |
+| `MAX_PRS_PER_DAY` | `3` | Maximum PR count allowed by the local store's rolling 24-hour check. |
+| `WORKERS` | `3` | Maximum issue agents running concurrently. |
+| `MAX_FIX_ATTEMPTS` | `3` | Patch-generation and validation attempts per task. |
+| `MAX_REVIEW_ROUNDS` | `5` | Maximum automatic code-update rounds per PR. |
+| `MAX_CONTEXT_CHARS` | `24000` | Approximate character budget for selected file contents. |
+| `RUN_TESTS` | `false` | Deprecated in remote mode; repository tests are not run locally. |
+| `WORKSPACE` | `./workspace` | Local output directory for dry-run diffs. |
+| `DB_PATH` | `./issuepilot.db` | SQLite state database. |
+
+## State and task outcomes
+
+The SQLite `tasks` table uses `(repo, issue)` as its unique key. Common statuses are `working`, `queued`, `skipped`,
+`error`, `dry_run_done`, `pr_open`, `merged`, and `closed`. The `seen` table deduplicates PR feedback.
+
+Current behavior to be aware of:
+
+- Existing task rows are treated as already claimed. Failed, skipped, queued, and dry-run tasks are not automatically
+  retried; manually re-running one requires resetting its stored task record.
+- A task queued by the PR cap is not automatically resumed when capacity becomes available.
+- The PR cap is calculated from stored task creation times in a rolling 24-hour window, not GitHub's PR creation time.
+- SQLite is suitable for a single local process, not a distributed worker deployment.
+
+## Safety and limitations
+
+- Dry-run is enabled by default. Live mode can create a fork branch and submit a PR.
+- Discovery's AI-contribution policy check is a text-pattern filter, not a definitive policy interpretation.
+- LLM output is untrusted input. Edits are path-checked, must match fetched content unambiguously, and are validated only
+  for supported file syntax before commit.
+- No repository code is executed locally. CI may still run code in the pull request according to the target repository's
+  workflow configuration; review the target's contribution policy and CI before enabling live mode.
+- GitHub and Groq rate limits can make discovery or issue processing slow.
+- Results depend on GitHub code-search coverage, LLM quality, available file context, and the target repository's CI.
+- The review loop polls instead of using webhooks; there is no dashboard, distributed queue, or automatic CI-failure fixer.
+
+## Docker
+
+Build and run the CLI with the same environment variables:
+
+```powershell
+docker build -t issuepilot .
+docker run --rm --env-file .env -v "${PWD}/workspace:/app/workspace" issuepilot status
+```
+
+The workspace mount persists local dry-run diffs. SQLite persistence is controlled separately by `DB_PATH`; mount its
+parent directory as well if the database must survive container removal.

@@ -1,7 +1,7 @@
-"""Runs many agents in parallel: each one owns one issue end-to-end (clone -> fix -> push -> PR)."""
+"""Runs many agents in parallel, using GitHub APIs without cloning repositories."""
 from __future__ import annotations
 import asyncio, logging
-from pathlib import Path
+import uuid
 from .config import Settings
 from .discovery import Candidate, discover
 from .fixer import solve, analyze
@@ -9,13 +9,12 @@ from .github import GitHub
 from .llm import LLM
 from .reviewer import review_pass
 from .store import Store
-from . import repo as R
 
 log = logging.getLogger("orchestrator")
 
 PR_SYS = ("Write a concise GitHub pull request description in Markdown from the change summary. Sections: "
-          "'What', 'Why', 'How tested'. Be honest: only claim tests that were actually run. If a PR template is given, "
-          "follow its headings. No hype.")
+          "'What', 'Why', 'How tested'. Be honest: tests were not run locally and repository CI should validate the "
+          "change. If a PR template is given, follow its headings. No hype.")
 
 
 class Orchestrator:
@@ -24,9 +23,6 @@ class Orchestrator:
 
     async def close(self):
         await self.gh.close()
-
-    def workdir(self, repo: str, issue: int) -> Path:
-        return self.s.workspace / repo.replace("/", "__") / f"issue-{issue}"
 
     async def agent(self, c: Candidate) -> None:
         s, repo, n = self.s, c.repo, c.number
@@ -39,48 +35,40 @@ class Orchestrator:
                 self.store.update(repo, n, status="queued", note="daily PR cap reached")
                 return
             info = await self.gh.get_repo(repo)
-            base, root = info["default_branch"], self.workdir(repo, n)
-            log.info("%s cloning", tag)
-            await R.clone(f"https://github.com/{repo}.git", root)
+            base = info["default_branch"]
+            ref = (await self.gh.get_ref(repo, base))["object"]["sha"]
             me = await self.gh.me()
-            await R.git(root, "config", "user.name", me.get("name") or me["login"])
-            await R.git(root, "config", "user.email", f'{me["id"]}+{me["login"]}@users.noreply.github.com')
-            branch = f"issuepilot/issue-{n}"
-            await R.git(root, "checkout", "-b", branch)
+            branch = f"issuepilot/issue-{n}-{uuid.uuid4().hex[:8]}"
 
-            log.info("%s analysing repo + solving", tag)
-            brief = await analyze(self.llm, root)
+            log.info("%s analysing repository through GitHub APIs", tag)
+            brief = await analyze(self.gh, self.llm, repo, ref)
             task = f"Issue #{n}: {c.title}\n\n{c.body}"
-            res = await solve(s, self.llm, root, task, brief=brief)
+            res = await solve(s, self.gh, self.llm, repo, ref, task, brief=brief)
             if not res.ok:
                 log.info("%s gave up: %s", tag, res.reason)
                 self.store.update(repo, n, status="skipped", note=res.reason)
                 return
 
-            await R.git(root, "add", "--", *res.changed)
-            await R.git(root, "commit", "-m", f"{res.pr_title}\n\nFixes #{n}")
-            diff = await R.git(root, "diff", "HEAD~1", "HEAD")
-
             if s.dry_run:
                 out = s.workspace / "patches"
                 out.mkdir(exist_ok=True)
                 (out / f"{repo.replace('/', '__')}-{n}.diff").write_text(
-                    f"# {res.pr_title}\n# {c.url}\n# {res.summary}\n\n{diff}")
+                    f"# {res.pr_title}\n# {c.url}\n# {res.summary}\n\n{res.diff}")
                 log.info("%s DRY RUN: patch saved to workspace/patches (files: %s)", tag, res.changed)
                 self.store.update(repo, n, status="dry_run_done", branch=branch, note=res.summary[:300])
                 return
 
             fork = await self.gh.ensure_fork(repo)
-            push_url = f'https://x-access-token:{s.github_token}@github.com/{fork["full_name"]}.git'
-            await R.run(["git", "push", push_url, f"{branch}:{branch}", "--force"], cwd=root)
+            await self.gh.commit_files(fork["full_name"], ref, branch,
+                                       f"{res.pr_title}\n\nFixes #{n}", res.changes, create_branch=True)
 
             template = ""
             for p in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md", "pull_request_template.md"):
-                template = R.read(root, p, 2000) or template
+                template = (await self.gh.file_text(repo, p, ref=ref) or template)[:2000]
             body = await self.llm.chat(PR_SYS, f"Summary: {res.summary}\nFiles: {res.changed}\nIssue: #{n}\n"
-                                                 f"Tests run: {'repo test suite' if s.run_tests else 'syntax checks only'}\n"
+                                                 "Tests run locally: no (repository CI should validate this PR)\n"
                                                  f"PR template:\n{template}", max_tokens=600)
-            body += (f"\n\nFixes #{n}\n\n---\n_This PR was prepared with an AI-assisted agent (Groq Llama) and "
+            body += (f"\n\nFixes #{n}\n\n---\n_This PR was prepared with an AI-assisted agent and "
                      f"submitted by @{me['login']}, who is responsible for it. Feedback is welcome._")
             pr = await self.gh.create_pr(repo, f'{me["login"]}:{branch}', base, res.pr_title, body)
             log.info("%s PR opened: %s", tag, pr["html_url"])

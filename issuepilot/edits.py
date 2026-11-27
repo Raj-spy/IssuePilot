@@ -64,3 +64,30 @@ def apply_changes(root: Path, data: dict) -> list[str]:
         p.write_text(str(f.get("content", "")), encoding="utf-8")
         changed.append(rel)
     return changed
+
+
+def apply_remote_changes(contents: dict[str, str], data: dict) -> dict[str, str]:
+    """Apply edits to fetched file contents without creating a local repository copy."""
+    changed: dict[str, str] = {}
+    for edit in data.get("edits") or []:
+        rel = _remote_path(edit.get("path", ""))
+        if rel not in contents:
+            raise EditError(f"file was not fetched from the repository: {rel}")
+        text = changed.get(rel, contents[rel])
+        changed[rel] = apply_edit(text, str(edit.get("search", "")), str(edit.get("replace", "")))
+
+    for new_file in data.get("new_files") or []:
+        rel = _remote_path(new_file.get("path", ""))
+        if rel in contents or rel in changed:
+            raise EditError(f"new file already exists: {rel}")
+        changed[rel] = str(new_file.get("content", ""))
+    return changed
+
+
+def _remote_path(value: object) -> str:
+    rel = str(value)
+    parts = rel.split("/")
+    if (not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel
+            or any(part in ("", ".", "..", ".git") for part in parts)):
+        raise EditError(f"invalid repository path: {rel}")
+    return rel

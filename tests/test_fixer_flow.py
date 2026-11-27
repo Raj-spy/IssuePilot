@@ -1,36 +1,42 @@
-"""Offline end-to-end check of the fix loop with a scripted fake LLM and a real local git repo."""
-import asyncio, subprocess
+"""Offline check of the remote patch flow using a fake GitHub API and LLM."""
+import asyncio
 from issuepilot.config import Settings
 from issuepilot.fixer import solve
+
+
+class FakeGitHub:
+    def __init__(self):
+        self.files = {"calc.py": "def add(a, b):\n    return a - b\n"}
+        self.reads = []
+
+    async def file_text(self, repo, path, ref=None):
+        self.reads.append((repo, path, ref))
+        return self.files.get(path)
 
 
 class FakeLLM:
     def __init__(self):
         self.calls = 0
 
-    async def chat(self, *a, **k):
-        return "brief"
-
-    async def json(self, system, user, **k):
-        if "keywords" in system:
-            return {"keywords": ["add", "calc"]}
-        if "choose the 1-4 files" in system:
-            return {"files": ["calc.py"]}
+    async def json(self, system, user, **kwargs):
         self.calls += 1
-        if self.calls == 1:  # first attempt: broken syntax -> validator must reject
+        if self.calls == 1:
             return {"edits": [{"path": "calc.py", "search": "return a - b", "replace": "return a +"}],
-                    "pr_title": "x", "summary": "x"}
+                    "pr_title": "Fix add()", "summary": "Correct the addition result."}
         return {"edits": [{"path": "calc.py", "search": "return a - b", "replace": "return a + b"}],
-                "pr_title": "Fix add()", "summary": "add() now adds."}
+                "pr_title": "Fix add()", "summary": "Correct the addition result."}
 
 
-def test_solve_retries_then_succeeds(tmp_path):
-    sh = lambda *c: subprocess.run(c, cwd=tmp_path, check=True, capture_output=True)
-    sh("git", "init", "-q")
-    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n")
-    sh("git", "add", "-A")
-    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
-    s = Settings(max_fix_attempts=3, workspace=tmp_path)
-    res = asyncio.run(solve(s, FakeLLM(), tmp_path, "add() subtracts instead of adding"))
-    assert res.ok and res.changed == ["calc.py"]
-    assert "return a + b" in (tmp_path / "calc.py").read_text()
+def test_solve_retries_invalid_remote_patch_then_succeeds():
+    github, llm = FakeGitHub(), FakeLLM()
+    settings = Settings(max_fix_attempts=3, run_tests=True)
+    result = asyncio.run(solve(settings, github, llm, "owner/repo", "base-sha",
+                               "add() subtracts instead of adding",
+                               files=["calc.py"], brief="A Python calculator"))
+
+    assert result.ok
+    assert result.changed == ["calc.py"]
+    assert "return a + b" in result.changes["calc.py"]
+    assert "return a + b" in result.diff
+    assert github.reads == [("owner/repo", "calc.py", "base-sha")]
+    assert llm.calls == 2

@@ -1,12 +1,16 @@
 from __future__ import annotations
 import asyncio, base64, logging, time
+import re
+from urllib.parse import quote
 import httpx
 
 log = logging.getLogger("gh")
 
 
 class GitHubError(Exception):
-    pass
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class GitHub:
@@ -35,7 +39,7 @@ class GitHub:
                 await asyncio.sleep(2 ** attempt)
                 continue
             if r.status_code >= 400:
-                raise GitHubError(f"{method} {url} -> {r.status_code}: {r.text[:300]}")
+                raise GitHubError(f"{method} {url} -> {r.status_code}: {r.text[:300]}", r.status_code)
             return r.json() if r.content else None
         raise GitHubError(f"{method} {url} failed after retries")
 
@@ -56,20 +60,100 @@ class GitHub:
     async def search_issues(self, q: str, per_page: int = 15):
         return await self._search("issues", q, per_page)
 
+    async def search_code(self, full: str, keywords: list[str], per_page: int = 10) -> list[dict]:
+        found: dict[str, dict] = {}
+        terms = []
+        for keyword in keywords:
+            terms.extend(re.findall(r"[\w.-]+", str(keyword)))
+        for term in list(dict.fromkeys(terms))[:5]:
+            if len(term) < 3:
+                continue
+            for item in await self._search("code", f"{term} repo:{full}", per_page):
+                found[item["path"]] = item
+            if len(found) >= per_page:
+                break
+        return list(found.values())
+
     async def get_repo(self, full: str) -> dict:
         return await self._req("GET", f"/repos/{full}")
 
     async def get_issue(self, full: str, n: int) -> dict:
         return await self._req("GET", f"/repos/{full}/issues/{n}")
 
-    async def file_text(self, full: str, path: str) -> str | None:
+    async def file_text(self, full: str, path: str, ref: str | None = None) -> str | None:
+        params = {"ref": ref} if ref else None
         try:
-            d = await self._req("GET", f"/repos/{full}/contents/{path}")
-        except GitHubError:
-            return None
-        if isinstance(d, dict) and d.get("content"):
+            d = await self._req("GET", f"/repos/{full}/contents/{quote(path, safe='/')}", params=params)
+        except GitHubError as e:
+            if e.status_code == 404:
+                return None
+            raise
+        if isinstance(d, dict) and d.get("content") is not None:
+            if d.get("encoding") != "base64":
+                raise GitHubError(f"GitHub did not return base64 content for {full}/{path}")
             return base64.b64decode(d["content"]).decode("utf-8", "replace")
+        raise GitHubError(f"GitHub returned no file content for {full}/{path}")
+
+    async def get_ref(self, full: str, branch: str) -> dict:
+        return await self._req("GET", f"/repos/{full}/git/ref/heads/{quote(branch, safe='')}")
+
+    async def get_commit(self, full: str, sha: str) -> dict:
+        return await self._req("GET", f"/repos/{full}/git/commits/{sha}")
+
+    async def get_tree(self, full: str, sha: str) -> dict:
+        return await self._req("GET", f"/repos/{full}/git/trees/{sha}")
+
+    async def get_tree_entry(self, full: str, tree_sha: str, path: str) -> dict | None:
+        parts = path.split("/")
+        for index, part in enumerate(parts):
+            tree = await self.get_tree(full, tree_sha)
+            entry = next((item for item in tree.get("tree", []) if item["path"] == part), None)
+            if entry is None:
+                return None
+            if index == len(parts) - 1:
+                return entry
+            if entry["type"] != "tree":
+                return None
+            tree_sha = entry["sha"]
         return None
+
+    async def create_blob(self, full: str, content: str) -> dict:
+        return await self._req("POST", f"/repos/{full}/git/blobs",
+                               json={"content": content, "encoding": "utf-8"})
+
+    async def create_tree(self, full: str, base_tree: str, entries: list[dict]) -> dict:
+        return await self._req("POST", f"/repos/{full}/git/trees",
+                               json={"base_tree": base_tree, "tree": entries})
+
+    async def create_commit(self, full: str, message: str, tree: str, parent: str) -> dict:
+        return await self._req("POST", f"/repos/{full}/git/commits",
+                               json={"message": message, "tree": tree, "parents": [parent]})
+
+    async def create_ref(self, full: str, branch: str, sha: str) -> dict:
+        return await self._req("POST", f"/repos/{full}/git/refs",
+                               json={"ref": f"refs/heads/{branch}", "sha": sha})
+
+    async def update_ref(self, full: str, branch: str, sha: str) -> dict:
+        return await self._req("PATCH", f"/repos/{full}/git/refs/heads/{quote(branch, safe='')}",
+                               json={"sha": sha, "force": False})
+
+    async def commit_files(self, full: str, base_sha: str, branch: str, message: str,
+                           changes: dict[str, str], *, create_branch: bool) -> dict:
+        base_commit = await self.get_commit(full, base_sha)
+        base_tree = base_commit["tree"]["sha"]
+        entries = []
+        for path, content in changes.items():
+            old = await self.get_tree_entry(full, base_tree, path)
+            blob = await self.create_blob(full, content)
+            entries.append({"path": path, "mode": old["mode"] if old else "100644",
+                            "type": "blob", "sha": blob["sha"]})
+        tree = await self.create_tree(full, base_tree, entries)
+        commit = await self.create_commit(full, message, tree["sha"], base_sha)
+        if create_branch:
+            await self.create_ref(full, branch, commit["sha"])
+        else:
+            await self.update_ref(full, branch, commit["sha"])
+        return commit
 
     async def ensure_fork(self, full: str) -> dict:
         me = (await self.me())["login"]

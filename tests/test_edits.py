@@ -1,5 +1,5 @@
 import pytest
-from issuepilot.edits import apply_edit, EditError, apply_changes
+from issuepilot.edits import apply_edit, EditError, apply_changes, apply_remote_changes
 from issuepilot.llm import parse_json
 from issuepilot.repo import bans_ai
 
@@ -31,6 +31,22 @@ def test_apply_changes(tmp_path):
     ch = apply_changes(tmp_path, {"edits": [{"path": "m.py", "search": "'a'", "replace": "'b'"}],
                                   "new_files": [{"path": "t/new.py", "content": "x=1\n"}]})
     assert sorted(ch) == ["m.py", "t/new.py"] and (tmp_path / "m.py").read_text() == "print('b')\n"
+
+
+def test_apply_remote_changes_and_reject_unfetched_or_unsafe_paths():
+    original = {"src/calc.py": "def add(a, b):\n    return a - b\n"}
+    changed = apply_remote_changes(original, {
+        "edits": [{"path": "src/calc.py", "search": "return a - b", "replace": "return a + b"}],
+        "new_files": [{"path": "tests/test_calc.py", "content": "assert True\n"}],
+    })
+    assert changed == {
+        "src/calc.py": "def add(a, b):\n    return a + b\n",
+        "tests/test_calc.py": "assert True\n",
+    }
+    with pytest.raises(EditError):
+        apply_remote_changes(original, {"edits": [{"path": "../outside.py", "search": "x", "replace": "y"}]})
+    with pytest.raises(EditError):
+        apply_remote_changes(original, {"edits": [{"path": "not-fetched.py", "search": "x", "replace": "y"}]})
 
 
 def test_parse_json_fenced():
