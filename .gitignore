@@ -1,0 +1,9 @@
+@"
+.env
+*.db
+workspace/
+__pycache__/
+*.pyc
+.venv/
+venv/
+"@ | Out-File -Encoding utf8 .gitignore

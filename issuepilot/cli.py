@@ -1,0 +1,55 @@
+from __future__ import annotations
+import argparse, asyncio, logging
+from .config import Settings
+from .discovery import discover
+from .orchestrator import Orchestrator
+from .reviewer import review_pass
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser("issuepilot", description="Autonomous GitHub issue-fixing agents")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("discover", help="list issues that match your profile (no changes made)")
+    f = sub.add_parser("fix", help="solve ONE specific issue (best way to test)")
+    f.add_argument("repo"), f.add_argument("issue", type=int)
+    sub.add_parser("cycle", help="one full cycle: reviews -> discovery -> parallel fixes")
+    r = sub.add_parser("run", help="run cycles forever")
+    r.add_argument("--interval", type=int, default=30, help="minutes between cycles")
+    sub.add_parser("reviews", help="process reviewer feedback on open PRs once")
+    sub.add_parser("status", help="show all tasks")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    s = Settings.load()
+    if a.cmd != "status":
+        s.validate()
+    print(f"[mode] {'DRY RUN (no push/PR)' if s.dry_run else 'LIVE (will push and open PRs)'} | model={s.model} | workers={s.workers}")
+
+    async def go():
+        o = Orchestrator(s)
+        try:
+            if a.cmd == "discover":
+                for c in await discover(s, o.gh, o.llm):
+                    print(f"{c.score:>4.0f}/10  {c.repo}#{c.number}  {c.title}\n          {c.url}\n          {c.reason}")
+            elif a.cmd == "fix":
+                await o.fix_one(a.repo, a.issue)
+            elif a.cmd == "cycle":
+                await o.cycle()
+            elif a.cmd == "run":
+                await o.forever(a.interval)
+            elif a.cmd == "reviews":
+                await review_pass(o)
+            elif a.cmd == "status":
+                for t in o.store.all():
+                    print(f"{t['status']:<14} {t['repo']}#{t['issue']}  PR={t['pr_url'] or '-'}  rounds={t['rounds']}  {t['note'] or ''}")
+        finally:
+            await o.close()
+
+    asyncio.run(go())
+
+
+if __name__ == "__main__":
+    main()

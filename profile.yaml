@@ -1,0 +1,14 @@
+# Your background. Discovery + relevance scoring use this.
+name: Raj
+summary: >
+  DevOps / platform engineer. Python and .NET services in production, Docker, Kubernetes,
+  CI/CD (GitHub Actions), Linux server admin, observability, and LLM/AI infrastructure.
+languages: [Python, Go, Shell, TypeScript]
+topics: [devops, kubernetes, docker, ci-cd, observability, infrastructure-as-code, llmops]
+min_stars: 1000
+max_issue_comments: 8
+labels: ["good first issue", "help wanted"]
+# Optional hand-picked repos searched every cycle (owner/name). Start with YOUR OWN sandbox repo.
+seed_repos: []
+# Repos you never want touched
+blocklist: []
