@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     groq_api_key: str = Field(default="", validation_alias="GROQ_API_KEY")
     model: str = Field(default="llama-3.1-8b-instant", validation_alias="GROQ_MODEL")
     review_model: str = Field(default="", validation_alias="REVIEW_MODEL")
+    json_max_tokens: int = Field(default=2000, ge=1500, le=8000, validation_alias="JSON_MAX_TOKENS")
+    reasoning_effort: Literal["low", "medium", "high"] = Field(
+        default="low", validation_alias="REASONING_EFFORT"
+    )
+    llm_tokens_per_minute: int = Field(
+        default=20000, ge=1000, validation_alias="LLM_TOKENS_PER_MINUTE"
+    )
     dry_run: bool = Field(default=True, validation_alias="DRY_RUN")
     approval_required: bool = Field(default=True, validation_alias="APPROVAL_REQUIRED")
     max_prs_per_day: int = Field(default=3, ge=1, validation_alias="MAX_PRS_PER_DAY")

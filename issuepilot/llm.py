@@ -1,80 +1,211 @@
+"""Groq client wrapper with bounded retries, structured output validation, and token pacing."""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import random
 import re
-from typing import Any
+import time
+from collections import deque
+from email.utils import parsedate_to_datetime
+from typing import Literal, NotRequired, TypedDict, TypeVar
 
-from groq import APIConnectionError, APIStatusError, AsyncGroq, RateLimitError
-from pydantic import BaseModel
+from groq import APIStatusError, AsyncGroq, RateLimitError
+from pydantic import BaseModel, ValidationError
 
 from .config import Settings
 
 log = logging.getLogger("llm")
 
+T = TypeVar("T", bound=BaseModel)
+
+
+class ReasoningOptions(TypedDict):
+    reasoning_effort: NotRequired[Literal["low", "medium", "high"]]
+
+
+class LLMOutputError(Exception):
+    """Raised when the model repeatedly returns empty or invalid structured output."""
+
+
+class LLMRateLimitError(Exception):
+    """Raised after retrying a provider rate limit without success."""
+
+
+class TokenPerMinuteLimiter:
+    """A shared rolling-window token budget for calls made by one LLM client."""
+
+    def __init__(self, tokens_per_minute: int, window_seconds: float = 60.0):
+        self.tokens_per_minute = tokens_per_minute
+        self.window_seconds = window_seconds
+        self._events: deque[tuple[float, int]] = deque()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self, tokens: int) -> None:
+        if tokens > self.tokens_per_minute:
+            raise ValueError(
+                f"request estimate ({tokens} tokens) exceeds the per-minute budget "
+                f"({self.tokens_per_minute})"
+            )
+        while True:
+            async with self._lock:
+                now = time.monotonic()
+                cutoff = now - self.window_seconds
+                while self._events and self._events[0][0] <= cutoff:
+                    self._events.popleft()
+                used = sum(count for _, count in self._events)
+                if used + tokens <= self.tokens_per_minute:
+                    self._events.append((now, tokens))
+                    return
+                wait_seconds = max(0.01, self.window_seconds - (now - self._events[0][0]))
+            await asyncio.sleep(wait_seconds)
+
 
 class LLM:
-    """Thin Groq wrapper: global concurrency cap, retry/backoff on 429, tolerant JSON parsing."""
+    """Thin Groq wrapper with shared rate limiting and strict JSON output handling."""
+
+    JSON_ATTEMPTS = 3
+    RATE_LIMIT_ATTEMPTS = 3
+    REQUEST_TIMEOUT_SECONDS = 30.0
 
     def __init__(self, s: Settings, concurrency: int = 4):
-        self.client = AsyncGroq(api_key=s.groq_api_key)
+        self.client = AsyncGroq(api_key=s.groq_api_key, timeout=self.REQUEST_TIMEOUT_SECONDS)
         self.model = s.model
+        self.reasoning_effort = s.reasoning_effort
+        self.json_max_tokens = s.json_max_tokens
         self.sem = asyncio.Semaphore(concurrency)
+        self.token_limiter = TokenPerMinuteLimiter(s.llm_tokens_per_minute)
 
-    async def chat(self, system: str, user: str, *, json_mode: bool = False,
-                   temperature: float = 0.2, max_tokens: int = 2048, model: str | None = None) -> str:
+    async def chat(
+        self,
+        system: str,
+        user: str,
+        *,
+        json_mode: bool = False,
+        temperature: float = 0.2,
+        max_tokens: int = 2048,
+        model: str | None = None,
+    ) -> str:
         selected_model = model or self.model
-        reasoning = selected_model.startswith(("openai/gpt-oss", "qwen/"))
-        kw: dict[str, Any] = {
-            "model": selected_model,
-            "temperature": temperature,
-            "max_tokens": max_tokens + (2000 if reasoning else 0),
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        }
-        if json_mode:
-            kw["response_format"] = {"type": "json_object"}
-        if selected_model.startswith("openai/gpt-oss"):
-            kw["reasoning_effort"] = "low"
-        for attempt in range(6):
+        supports_reasoning_effort = selected_model.startswith("openai/gpt-oss")
+        requested_tokens = max_tokens + (2000 if supports_reasoning_effort else 0)
+        estimated_prompt_tokens = (len(system) + len(user) + 3) // 4
+        reservation = estimated_prompt_tokens + requested_tokens
+        reasoning_options: ReasoningOptions = {}
+        if supports_reasoning_effort:
+            reasoning_options["reasoning_effort"] = self.reasoning_effort
+        last_rate_limit: APIStatusError | None = None
+
+        for attempt in range(self.RATE_LIMIT_ATTEMPTS):
+            await self.token_limiter.acquire(reservation)
             try:
                 async with self.sem:
-                    r = await self.client.chat.completions.create(**kw)  # type: ignore[call-overload]
-                text = r.choices[0].message.content or ""
-                if text.strip():
-                    return text
-                kw["max_tokens"] = int(kw["max_tokens"] * 1.5)  # empty reply: retry with more room
-            except RateLimitError:
-                wait = min(60, 5 * (2 ** attempt))
-                log.warning("Groq rate limit, sleeping %ss", wait)
-                await asyncio.sleep(wait)
-            except (APIConnectionError, APIStatusError) as e:
-                code = getattr(e, "status_code", 500)
-                if code < 500 and code != 400:
+                    response = await self.client.chat.completions.create(
+                        model=selected_model,
+                        temperature=temperature,
+                        max_tokens=requested_tokens,
+                        messages=[
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user},
+                        ],
+                        response_format={"type": "json_object"} if json_mode else None,
+                        timeout=self.REQUEST_TIMEOUT_SECONDS,
+                        **reasoning_options,
+                    )
+                return response.choices[0].message.content or ""
+            except RateLimitError as exc:
+                last_rate_limit = exc
+            except APIStatusError as exc:
+                if exc.status_code != 429:
                     raise
-                if code == 400 and json_mode:
-                    kw.pop("response_format", None)  # json_validate_failed: retry in plain mode
-                await asyncio.sleep(2 ** attempt)
-        raise RuntimeError("LLM call failed after retries")
+                last_rate_limit = exc
 
-    async def json(self, system: str, user: str, *, schema: type[BaseModel],
-                   model: str | None = None, **kw) -> dict:
-        raw = await self.chat(system + "\nRespond with a single valid JSON object only.", user,
-                              json_mode=True, model=model, **kw)
-        return schema.model_validate(parse_json(raw)).model_dump()
+            if attempt + 1 < self.RATE_LIMIT_ATTEMPTS:
+                delay = _retry_delay(last_rate_limit, attempt)
+                log.warning("Groq rate limited; retrying in %.2fs", delay)
+                await asyncio.sleep(delay)
+
+        raise LLMRateLimitError(
+            f"Groq rate limit persisted after {self.RATE_LIMIT_ATTEMPTS} attempts"
+        ) from last_rate_limit
+
+    async def json(
+        self,
+        system: str,
+        user: str,
+        *,
+        schema: type[T],
+        model: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float = 0.2,
+    ) -> dict:
+        output_budget = max(self.json_max_tokens, max_tokens or self.json_max_tokens)
+        schema_instruction = json.dumps(schema.model_json_schema(), separators=(",", ":"))
+        prompt_system = (
+            f"{system}\nRespond with exactly one JSON object matching this JSON schema: "
+            f"{schema_instruction}"
+        )
+        last_error = "empty model response"
+
+        for attempt in range(self.JSON_ATTEMPTS):
+            corrective_instruction = ""
+            if attempt:
+                corrective_instruction = (
+                    "\nThe previous response was empty, invalid JSON, or did not match the schema. "
+                    "Return a complete valid JSON object matching the schema exactly."
+                )
+            raw = await self.chat(
+                prompt_system + corrective_instruction,
+                user,
+                json_mode=True,
+                model=model,
+                max_tokens=output_budget,
+                temperature=temperature,
+            )
+            try:
+                if not raw.strip():
+                    raise ValueError("model returned empty content")
+                validated = schema.model_validate(parse_json(raw))
+                return validated.model_dump()
+            except (json.JSONDecodeError, ValidationError, ValueError, TypeError) as exc:
+                last_error = str(exc)[:800] or type(exc).__name__
+
+        raise LLMOutputError(
+            f"LLM returned invalid structured output after {self.JSON_ATTEMPTS} attempts: {last_error}"
+        )
+
+
+def _retry_delay(error: APIStatusError | None, attempt: int) -> float:
+    headers = error.response.headers if error is not None else {}
+    retry_after = headers.get("retry-after")
+    exponential_backoff = min(60.0, 2.0**attempt)
+    if retry_after:
+        try:
+            server_delay = max(0.0, float(retry_after))
+            return max(server_delay, exponential_backoff) + random.uniform(0.0, 0.5)
+        except ValueError:
+            try:
+                retry_time = parsedate_to_datetime(retry_after).timestamp()
+                server_delay = max(0.0, retry_time - time.time())
+                return max(server_delay, exponential_backoff) + random.uniform(0.0, 0.5)
+            except (TypeError, ValueError, OverflowError):
+                log.warning("Ignoring malformed Retry-After header")
+    return exponential_backoff + random.uniform(0.0, 0.5)
 
 
 def parse_json(raw: str) -> dict:
-    raw = raw.strip()
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"\A```(?:json)?\s*", "", text, count=1, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```\Z", "", text, count=1).strip()
     try:
-        return json.loads(raw)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
-        pass
-    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
-    start, end = raw.find("{"), raw.rfind("}")
-    if start != -1 and end > start:
-        try:
-            return json.loads(raw[start:end + 1])
-        except json.JSONDecodeError:
-            pass
-    raise ValueError(f"LLM returned invalid JSON: {raw[:200]}")
+        start, end = text.find("{"), text.rfind("}")
+        if start == -1 or end <= start:
+            raise
+        parsed = json.loads(text[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise TypeError("model response must be a JSON object")
+    return parsed
