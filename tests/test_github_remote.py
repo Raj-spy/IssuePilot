@@ -13,6 +13,18 @@ def test_write_guard_is_required_before_any_remote_write():
         github._assert_write_allowed("owner/repo")
 
 
+def test_recursive_tree_request_sets_recursive_query_parameter():
+    github = GitHub.__new__(GitHub)
+    github._req = AsyncMock(return_value={"truncated": False, "tree": []})
+
+    result = asyncio.run(github.get_tree("owner/repo", "tree-sha", recursive=True))
+
+    assert result == {"truncated": False, "tree": []}
+    github._req.assert_awaited_once_with(
+        "GET", "/repos/owner/repo/git/trees/tree-sha", params={"recursive": "1"}
+    )
+
+
 def test_remote_commit_preserves_file_mode_and_creates_branch():
     github = GitHub.__new__(GitHub)
     github.set_write_guard(lambda repo: None)

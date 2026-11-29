@@ -115,8 +115,9 @@ class GitHub:
     async def get_commit(self, full: str, sha: str) -> dict:
         return await self._req("GET", f"/repos/{full}/git/commits/{sha}")
 
-    async def get_tree(self, full: str, sha: str) -> dict:
-        return await self._req("GET", f"/repos/{full}/git/trees/{sha}")
+    async def get_tree(self, full: str, sha: str, *, recursive: bool = False) -> dict:
+        params = {"recursive": "1"} if recursive else None
+        return await self._req("GET", f"/repos/{full}/git/trees/{sha}", params=params)
 
     async def get_tree_entry(self, full: str, tree_sha: str, path: str) -> dict | None:
         parts = path.split("/")
