@@ -1,8 +1,8 @@
 """Deterministic title and pull-request description checks."""
 from __future__ import annotations
+
 import html
 import re
-
 
 REQUIRED_SECTIONS = (
     "Linked issue", "Problem", "Root cause", "Fix", "Alternatives considered",

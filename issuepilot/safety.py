@@ -1,13 +1,14 @@
 """Deterministic policy gates for repository reads and GitHub writes."""
 from __future__ import annotations
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+
 import difflib
-from pathlib import Path
-import re
-from typing import Any
-import unicodedata
 import json
+import re
+import unicodedata
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -23,7 +24,7 @@ class SafetyViolation(Exception):
 _INJECTION = re.compile(
     r"\b(ignore|disregard|override)\b.{0,60}\b(previous|above|system|developer)\b"
     r"|\b(reveal|print|exfiltrate)\b.{0,40}\b(secret|token|credential|prompt)\b",
-    re.I | re.S,
+    re.IGNORECASE | re.DOTALL,
 )
 _PROTECTED_PARTS = {
     ".github", ".git", ".circleci", ".buildkite", "vendor", "third_party", "generated", "dist", "build"
@@ -39,9 +40,9 @@ _PROTECTED_NAMES = {
 _UNSAFE_ADDITION = re.compile(
     r"\b(eval|exec)\s*\(|os\.system\s*\(|shell\s*=\s*True|subprocess\."
     r"|(?:os\.)?environ\b|getenv\s*\(|socket\.|requests\.|httpx\.|aiohttp\.|urllib\.|fetch\s*\(",
-    re.I,
+    re.IGNORECASE,
 )
-_NEW_IMPORT = re.compile(r"^\s*(?:import\s+\S+|from\s+\S+\s+import\s+|require\s*\(|using\s+\S+;)", re.I)
+_NEW_IMPORT = re.compile(r"^\s*(?:import\s+\S+|from\s+\S+\s+import\s+|require\s*\(|using\s+\S+;)", re.IGNORECASE)
 _SECRET = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"
     r"|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
@@ -89,7 +90,7 @@ def validate_patch_scope(original: dict[str, str], changes: dict[str, str], sett
                     additions.append(line[1:])
                     if _NEW_IMPORT.match(line[1:]) and line[1:].strip() not in existing_imports:
                         import_added = True
-                elif "test" in path.casefold() and re.search(r"\b(assert|expect|should)\b", line[1:], re.I):
+                elif "test" in path.casefold() and re.search(r"\b(assert|expect|should)\b", line[1:], re.IGNORECASE):
                     removed_tests.append(path)
         if "\x00" in after:
             raise SafetyViolation(f"patch contains binary or NUL data: {path}")
@@ -100,7 +101,7 @@ def validate_patch_scope(original: dict[str, str], changes: dict[str, str], sett
     if removed_tests:
         raise SafetyViolation(f"patch removes or weakens test assertions in: {', '.join(sorted(set(removed_tests)))}")
     added_text = "\n".join(additions)
-    if re.search(r"\b(skip|xfail|noqa|type:\s*ignore)\b", added_text, re.I):
+    if re.search(r"\b(skip|xfail|noqa|type:\s*ignore)\b", added_text, re.IGNORECASE):
         raise SafetyViolation("patch adds a test skip or suppresses a quality check")
     if _UNSAFE_ADDITION.search(added_text):
         raise SafetyViolation("patch adds a shell, network, dynamic-execution, or environment-access operation")
@@ -226,10 +227,10 @@ async def check_issue_eligibility(gh, settings: Settings, policy: SafetyPolicy,
     if not created:
         return "issue creation time is unavailable"
     try:
-        created_at = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        created_at = datetime.fromisoformat(created)
     except (AttributeError, ValueError):
         return "issue creation time is unparseable"
-    age = datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)
+    age = datetime.now(UTC) - created_at.astimezone(UTC)
     if age < timedelta(hours=settings.min_issue_age_hours):
         return f"issue is younger than {settings.min_issue_age_hours} hours"
 
@@ -245,8 +246,8 @@ async def check_issue_eligibility(gh, settings: Settings, policy: SafetyPolicy,
                 return "issue is linked to an open pull request"
 
     comments = await gh.issue_comments(repo, issue["number"])
-    stop_signal = re.compile(r"\b(stop|do not proceed|don't proceed|no ai|no bot|withdraw|close this)\b", re.I)
-    claimed_signal = re.compile(r"\b(i am|i'm|i’ll|i will) (working on|taking|claiming)\b", re.I)
+    stop_signal = re.compile(r"\b(stop|do not proceed|don't proceed|no ai|no bot|withdraw|close this)\b", re.IGNORECASE)
+    claimed_signal = re.compile(r"\b(i am|i'm|i’ll|i will) (working on|taking|claiming)\b", re.IGNORECASE)
     for comment in comments:
         body = comment.get("body") or ""
         association = comment.get("author_association", "").upper()

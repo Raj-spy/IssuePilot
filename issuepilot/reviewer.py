@@ -1,13 +1,14 @@
 """Review loop: read new reviewer comments / @mentions on our PRs, reply, fix, push again."""
 from __future__ import annotations
+
 import json
 import logging
 import re
 import time
-from datetime import timedelta
+
 from .fixer import solve
-from .schemas import ReviewDecision
 from .safety import SafetyViolation, check_repository_policy, untrusted_json
+from .schemas import ReviewDecision
 
 log = logging.getLogger("reviewer")
 
@@ -24,8 +25,9 @@ def _collect(me: str, reviews, inline, convo) -> list[tuple[str, str]]:
             items.append((f"review-{r['id']}", f"[review: {r['state']}] @{r['user']['login']}: {r['body']}"))
     for c in inline:
         if c["user"]["login"] != me:
-            items.append((f"inline-{c['id']}", f"[inline on {c['path']}] @{c['user']['login']}: {c['body']}\n"
-                                              f"diff context:\n{c.get('diff_hunk', '')[-500:]}"))
+            inline_text = (f"[inline on {c['path']}] @{c['user']['login']}: {c['body']}\n"
+                           f"diff context:\n{c.get('diff_hunk', '')[-500:]}")
+            items.append((f"inline-{c['id']}", inline_text))
     for c in convo:
         if c["user"].get("type") != "Bot" and "I pushed an update:" not in (c.get("body") or ""):
             items.append((f"comment-{c['id']}", f"[comment] @{c['user']['login']}: {c['body']}"))
@@ -59,7 +61,7 @@ async def review_pass(orch) -> None:
             new = [(k, v) for k, v in items if not store.seen(f"{repo}#{n}:{k}")]
             if not new:
                 continue
-            stop_signal = re.compile(r"\b(stop|do not proceed|don't proceed|no ai|no bot|withdraw)\b", re.I)
+            stop_signal = re.compile(r"\b(stop|do not proceed|don't proceed|no ai|no bot|withdraw)\b", re.IGNORECASE)
             stop_comment = next((comment for comment in await gh.issue_comments(repo, n)
                                  if comment.get("author_association", "").upper()
                                  in {"OWNER", "MEMBER", "COLLABORATOR"}
@@ -121,5 +123,5 @@ async def review_pass(orch) -> None:
                 store.mark_seen(f"{repo}#{n}:{k}")
         except SafetyViolation as e:
             log.warning("[%s PR#%d] blocked by safety policy: %s", repo, n, e)
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.exception("[%s PR#%d] review pass failed", repo, n)

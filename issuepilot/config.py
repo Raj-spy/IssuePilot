@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 from pathlib import Path
 from typing import Any
 
@@ -85,5 +86,5 @@ class Settings(BaseSettings):
         if missing:
             raise SystemExit(f"Missing env vars: {', '.join(missing)} (copy .env.example to .env)")
 
-    def validate(self) -> None:
+    def validate_settings(self) -> None:
         self.validate_credentials()

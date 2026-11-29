@@ -1,16 +1,18 @@
 """Analyze and edit selected files using GitHub APIs without cloning repositories."""
 from __future__ import annotations
+
 import difflib
 import json
 import logging
 from dataclasses import dataclass, field
+
+from . import repo as R
 from .config import Settings
 from .edits import EditError, apply_remote_changes
 from .github import GitHub
 from .llm import LLM
-from .schemas import FileSelection, PatchProposal, PatchReview, SearchKeywords
 from .safety import SafetyViolation, untrusted_json, validate_patch_scope
-from . import repo as R
+from .schemas import FileSelection, PatchProposal, PatchReview, SearchKeywords
 
 log = logging.getLogger("fixer")
 
@@ -94,7 +96,7 @@ async def locate(gh: GitHub, llm: LLM, repo: str, issue_text: str) -> list[str]:
 
 
 def _diff(original: dict[str, str], updated: dict[str, str]) -> str:
-    chunks = []
+    chunks: list[str] = []
     for path, after in updated.items():
         before = original.get(path, "")
         chunks.extend(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),

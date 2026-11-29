@@ -1,5 +1,6 @@
 """Offline check of the remote patch flow using a fake GitHub API and LLM."""
 import asyncio
+
 from issuepilot.config import Settings
 from issuepilot.fixer import solve
 from issuepilot.schemas import PatchReview

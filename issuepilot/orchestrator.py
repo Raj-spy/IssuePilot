@@ -1,16 +1,24 @@
 """Runs many agents in parallel, using GitHub APIs without cloning repositories."""
 from __future__ import annotations
-import asyncio, logging
+
+import asyncio
+import logging
 import uuid
 from pathlib import Path
+
 from .config import Settings
 from .discovery import Candidate, discover
-from .fixer import solve, analyze
+from .fixer import analyze, solve
 from .github import GitHub
 from .llm import LLM
-from .reviewer import review_pass
 from .pr_quality import build_pr_description, validate_pr_description
-from .safety import SafetyPolicy, SafetyViolation, check_issue_eligibility, check_repository_policy
+from .reviewer import review_pass
+from .safety import (
+    SafetyPolicy,
+    SafetyViolation,
+    check_issue_eligibility,
+    check_repository_policy,
+)
 from .store import Store
 
 log = logging.getLogger("orchestrator")
@@ -96,7 +104,7 @@ class Orchestrator:
         except SafetyViolation as e:
             log.info("%s blocked by safety policy: %s", tag, e)
             self.store.update(repo, n, status="skipped", note=str(e)[:300])
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.exception("%s failed", tag)
             self.store.update(repo, n, status="failed", note=str(e)[:300])
 
@@ -203,7 +211,7 @@ class Orchestrator:
         while True:
             try:
                 await self.cycle()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 log.exception("cycle failed")
             log.info("sleeping %d min (reviews are checked at the start of each cycle)", interval_min)
             await asyncio.sleep(interval_min * 60)

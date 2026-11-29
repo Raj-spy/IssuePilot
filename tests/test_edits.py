@@ -1,5 +1,6 @@
 import pytest
-from issuepilot.edits import apply_edit, EditError, apply_changes, apply_remote_changes
+
+from issuepilot.edits import EditError, apply_changes, apply_edit, apply_remote_changes
 from issuepilot.llm import parse_json
 from issuepilot.repo import bans_ai
 

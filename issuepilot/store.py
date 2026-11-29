@@ -1,5 +1,9 @@
 from __future__ import annotations
-import json, sqlite3, threading, time
+
+import json
+import sqlite3
+import threading
+import time
 from enum import StrEnum
 from pathlib import Path
 
@@ -44,7 +48,7 @@ TRANSITIONS = {
     "analyzing": {"patched", "skipped", "failed"},
     "patched": {"validated", "failed"},
     "validated": {"reviewed", "dry_run_done", "failed"},
-    "reviewed": {"awaiting_approval", "pr_open", "failed"},
+    "reviewed": {"awaiting_approval", "pr_open", "dry_run_done", "failed"},
     "awaiting_approval": {"pr_open", "abandoned", "failed"},
     "pr_open": {"awaiting_approval", "merged", "closed", "abandoned"},
     "queued": {"claimed", "abandoned", "failed"},

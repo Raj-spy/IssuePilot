@@ -1,14 +1,22 @@
 """Find open-source issues that fit the user's background."""
 from __future__ import annotations
+
 import json
-import logging, random
+import logging
+import random
 from dataclasses import dataclass
 from datetime import date, timedelta
+
 from .config import Settings
 from .github import GitHub, GitHubError
 from .llm import LLM
+from .safety import (
+    SafetyPolicy,
+    SafetyViolation,
+    check_repository_policy,
+    untrusted_json,
+)
 from .schemas import IssueRelevance
-from .safety import SafetyPolicy, SafetyViolation, check_repository_policy, untrusted_json
 
 log = logging.getLogger("discovery")
 

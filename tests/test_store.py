@@ -1,4 +1,5 @@
 import pytest
+
 from issuepilot.store import InvalidTaskTransition, Store, TaskStatus
 
 

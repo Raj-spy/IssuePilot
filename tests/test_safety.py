@@ -1,10 +1,19 @@
-from datetime import datetime, timedelta, timezone
 import asyncio
+from datetime import UTC, datetime, timedelta
+
 import pytest
+
 from issuepilot.config import Settings
-from issuepilot.safety import (AllowlistConfig, RepositoryAccess, SafetyPolicy, SafetyViolation,
-                               check_issue_eligibility, check_repository_policy, untrusted_json,
-                               validate_patch_scope)
+from issuepilot.safety import (
+    AllowlistConfig,
+    RepositoryAccess,
+    SafetyPolicy,
+    SafetyViolation,
+    check_issue_eligibility,
+    check_repository_policy,
+    untrusted_json,
+    validate_patch_scope,
+)
 
 
 def test_allowlist_requires_maintainer_opt_in_and_blocklist_wins(tmp_path):
@@ -76,13 +85,13 @@ def test_issue_eligibility_rejects_young_and_opt_out_issue():
         async def issue_comments(self, repo, number):
             return []
 
-    old_date = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    old_date = (datetime.now(UTC) - timedelta(days=2)).isoformat()
     policy = SafetyPolicy(Settings(), AllowlistConfig())
     base_issue = {"number": 7, "created_at": old_date, "assignees": [], "labels": [], "user": {}}
     settings = Settings(min_issue_age_hours=24)
     assert asyncio.run(check_issue_eligibility(FakeGitHub(), settings, policy, "owner/repo", base_issue)) is None
 
-    young_issue = {**base_issue, "created_at": datetime.now(timezone.utc).isoformat()}
+    young_issue = {**base_issue, "created_at": datetime.now(UTC).isoformat()}
     assert "younger" in asyncio.run(
         check_issue_eligibility(FakeGitHub(), settings, policy, "owner/repo", young_issue))
     opted_out = {**base_issue, "labels": [{"name": "no-bot"}]}

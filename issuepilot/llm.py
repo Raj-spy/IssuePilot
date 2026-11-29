@@ -1,7 +1,14 @@
 from __future__ import annotations
-import asyncio, json, logging, re
-from groq import AsyncGroq, RateLimitError, APIStatusError, APIConnectionError
+
+import asyncio
+import json
+import logging
+import re
+from typing import Any
+
+from groq import APIConnectionError, APIStatusError, AsyncGroq, RateLimitError
 from pydantic import BaseModel
+
 from .config import Settings
 
 log = logging.getLogger("llm")
@@ -19,9 +26,12 @@ class LLM:
                    temperature: float = 0.2, max_tokens: int = 2048, model: str | None = None) -> str:
         selected_model = model or self.model
         reasoning = selected_model.startswith(("openai/gpt-oss", "qwen/"))
-        kw = dict(model=selected_model, temperature=temperature,
-                  max_tokens=max_tokens + (2000 if reasoning else 0),
-                  messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
+        kw: dict[str, Any] = {
+            "model": selected_model,
+            "temperature": temperature,
+            "max_tokens": max_tokens + (2000 if reasoning else 0),
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        }
         if json_mode:
             kw["response_format"] = {"type": "json_object"}
         if selected_model.startswith("openai/gpt-oss"):
@@ -29,7 +39,7 @@ class LLM:
         for attempt in range(6):
             try:
                 async with self.sem:
-                    r = await self.client.chat.completions.create(**kw)
+                    r = await self.client.chat.completions.create(**kw)  # type: ignore[call-overload]
                 text = r.choices[0].message.content or ""
                 if text.strip():
                     return text
@@ -60,7 +70,7 @@ def parse_json(raw: str) -> dict:
         return json.loads(raw)
     except json.JSONDecodeError:
         pass
-    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip()
+    raw = re.sub(r"^```(?:json)?|```$", "", raw, flags=re.MULTILINE).strip()
     start, end = raw.find("{"), raw.rfind("}")
     if start != -1 and end > start:
         try:

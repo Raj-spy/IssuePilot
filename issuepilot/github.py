@@ -1,8 +1,13 @@
 from __future__ import annotations
-import asyncio, base64, logging, time
+
+import asyncio
+import base64
+import logging
 import re
-from typing import Callable
+import time
+from collections.abc import Callable
 from urllib.parse import quote
+
 import httpx
 
 log = logging.getLogger("gh")

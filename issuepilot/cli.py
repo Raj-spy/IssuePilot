@@ -1,5 +1,9 @@
 from __future__ import annotations
-import argparse, asyncio, logging
+
+import argparse
+import asyncio
+import logging
+
 from .config import Settings
 from .discovery import discover
 from .orchestrator import Orchestrator
@@ -14,9 +18,13 @@ def main() -> None:
     f.add_argument("repo"), f.add_argument("issue", type=int)
     approval = sub.add_parser("approve", help="publish a prepared task after human review")
     approval.add_argument("task_id", help="task identifier OWNER/REPO#ISSUE")
-    sub.add_parser("cycle", help="one full cycle: reviews -> discovery -> parallel fixes")
+    cycle = sub.add_parser("cycle", help="one full cycle: reviews -> discovery -> parallel fixes")
+    cycle.add_argument("--yes-live", action="store_true",
+                       help="acknowledge live processing of discovered issues")
     r = sub.add_parser("run", help="run cycles forever")
     r.add_argument("--interval", type=int, default=30, help="minutes between cycles")
+    r.add_argument("--yes-live", action="store_true",
+                   help="acknowledge live processing of discovered issues")
     sub.add_parser("reviews", help="process reviewer feedback on open PRs once")
     sub.add_parser("status", help="show all tasks")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -27,8 +35,14 @@ def main() -> None:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     s = Settings.load()
     if a.cmd != "status":
-        s.validate()
+        s.validate_settings()
+    if not s.dry_run and a.cmd in {"cycle", "run"} and not a.yes_live:
+        raise SystemExit(
+            "Live cycle/run requires explicit confirmation: pass --yes-live after reviewing the risks."
+        )
     print(f"[mode] {'DRY RUN (no push/PR)' if s.dry_run else 'LIVE (will push and open PRs)'} | model={s.model} | workers={s.workers}")
+    if not s.dry_run and a.cmd in {"cycle", "run"}:
+        print("[safety] Live discovery acknowledged with --yes-live; repository allowlist and approval gates still apply.")
 
     async def go():
         o = Orchestrator(s)
