@@ -2,6 +2,7 @@
 import asyncio
 from issuepilot.config import Settings
 from issuepilot.fixer import solve
+from issuepilot.schemas import PatchReview
 
 
 class FakeGitHub:
@@ -19,6 +20,8 @@ class FakeLLM:
         self.calls = 0
 
     async def json(self, system, user, **kwargs):
+        if kwargs.get("schema") is PatchReview:
+            return {"approved": True, "confidence": 0.95, "findings": []}
         self.calls += 1
         if self.calls == 1:
             return {"edits": [{"path": "calc.py", "search": "return a - b", "replace": "return a +"}],

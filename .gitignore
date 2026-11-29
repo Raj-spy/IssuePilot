@@ -1,9 +1,14 @@
-@"
 .env
 *.db
+*.db-*
+*.bak
 workspace/
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
 .venv/
 venv/
-"@ | Out-File -Encoding utf8 .gitignore
+dist/
+build/
+.mypy_cache/
+.ruff_cache/

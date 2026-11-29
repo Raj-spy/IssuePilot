@@ -1,5 +1,6 @@
 from __future__ import annotations
-import sqlite3, threading, time
+import json, sqlite3, threading, time
+from enum import StrEnum
 from pathlib import Path
 
 SCHEMA = """
@@ -8,7 +9,54 @@ CREATE TABLE IF NOT EXISTS tasks(
   pr_number INTEGER, pr_url TEXT, rounds INTEGER DEFAULT 0, note TEXT,
   created REAL, updated REAL, PRIMARY KEY(repo, issue));
 CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS repo_flags(
+  repo TEXT PRIMARY KEY, reason TEXT NOT NULL, until REAL NOT NULL
+);
 """
+MIGRATION_COLUMNS = {
+    "approval_payload": "TEXT",
+}
+
+
+class TaskStatus(StrEnum):
+    CLAIMED = "claimed"
+    ANALYZING = "analyzing"
+    PATCHED = "patched"
+    VALIDATED = "validated"
+    REVIEWED = "reviewed"
+    AWAITING_APPROVAL = "awaiting_approval"
+    PR_OPEN = "pr_open"
+    MERGED = "merged"
+    CLOSED = "closed"
+    ABANDONED = "abandoned"
+    FAILED = "failed"
+    QUEUED = "queued"
+    SKIPPED = "skipped"
+    DRY_RUN_DONE = "dry_run_done"
+
+
+class InvalidTaskTransition(Exception):
+    pass
+
+
+TRANSITIONS = {
+    "claimed": {"analyzing", "queued", "skipped", "failed"},
+    "analyzing": {"patched", "skipped", "failed"},
+    "patched": {"validated", "failed"},
+    "validated": {"reviewed", "dry_run_done", "failed"},
+    "reviewed": {"awaiting_approval", "pr_open", "failed"},
+    "awaiting_approval": {"pr_open", "abandoned", "failed"},
+    "pr_open": {"awaiting_approval", "merged", "closed", "abandoned"},
+    "queued": {"claimed", "abandoned", "failed"},
+    "working": {"analyzing", "queued", "skipped", "failed"},
+    "error": {"claimed", "abandoned"},
+    "skipped": {"claimed", "abandoned"},
+    "dry_run_done": {"claimed", "abandoned"},
+    "failed": {"claimed", "abandoned"},
+    "closed": {"claimed", "abandoned"},
+    "merged": set(),
+    "abandoned": set(),
+}
 
 
 class Store:
@@ -18,13 +66,22 @@ class Store:
         self.lock = threading.Lock()
         with self.lock:
             self.db.executescript(SCHEMA)
+            existing = {row["name"] for row in self.db.execute("PRAGMA table_info(tasks)")}
+            for name, kind in MIGRATION_COLUMNS.items():
+                if name not in existing:
+                    self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {kind}")
+            self.db.execute("CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY, applied REAL)")
+            self.db.execute("INSERT OR IGNORE INTO schema_migrations(version, applied) VALUES(1, ?)", (time.time(),))
+            self.db.execute("UPDATE tasks SET status='claimed' WHERE status='working'")
+            self.db.execute("UPDATE tasks SET status='failed' WHERE status='error'")
+            self.db.commit()
 
     def claim(self, repo: str, issue: int, title: str = "") -> bool:
         """Atomically reserve an issue so parallel agents never collide."""
         with self.lock:
             try:
                 self.db.execute("INSERT INTO tasks(repo,issue,title,status,created,updated) VALUES(?,?,?,?,?,?)",
-                                (repo, issue, title, "working", time.time(), time.time()))
+                                (repo, issue, title, TaskStatus.CLAIMED, time.time(), time.time()))
                 self.db.commit()
                 return True
             except sqlite3.IntegrityError:
@@ -32,8 +89,21 @@ class Store:
 
     def update(self, repo: str, issue: int, **fields):
         fields["updated"] = time.time()
+        allowed = {"title", "status", "branch", "fork", "pr_number", "pr_url", "rounds", "note",
+                   "approval_payload"}
+        invalid = set(fields) - allowed - {"updated"}
+        if invalid:
+            raise ValueError(f"unsupported task fields: {', '.join(sorted(invalid))}")
         cols = ", ".join(f"{k}=?" for k in fields)
         with self.lock:
+            if "status" in fields:
+                row = self.db.execute("SELECT status FROM tasks WHERE repo=? AND issue=?",
+                                      (repo, issue)).fetchone()
+                if row is None:
+                    raise KeyError(f"task not found: {repo}#{issue}")
+                current, target = row["status"], str(fields["status"])
+                if target != current and target not in TRANSITIONS.get(current, set()):
+                    raise InvalidTaskTransition(f"illegal task transition {current} -> {target} for {repo}#{issue}")
             self.db.execute(f"UPDATE tasks SET {cols} WHERE repo=? AND issue=?", (*fields.values(), repo, issue))
             self.db.commit()
 
@@ -53,6 +123,35 @@ class Store:
         since = time.time() - 86400
         with self.lock:
             return self.db.execute("SELECT COUNT(*) FROM tasks WHERE pr_number IS NOT NULL AND created>?", (since,)).fetchone()[0]
+
+    def repo_in_cooldown(self, repo: str, days: int = 30) -> bool:
+        since = time.time() - days * 86400
+        with self.lock:
+            row = self.db.execute(
+                "SELECT 1 FROM tasks WHERE repo=? AND status='closed' AND pr_number IS NOT NULL "
+                "AND updated>? LIMIT 1", (repo, since)).fetchone()
+            return row is not None
+
+    def save_approval_payload(self, repo: str, issue: int, payload: dict):
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+        self.update(repo, issue, status="awaiting_approval", approval_payload=encoded)
+
+    def pending_approval(self, repo: str, issue: int):
+        row = self.get(repo, issue)
+        if row is None or row["status"] != "awaiting_approval" or not row["approval_payload"]:
+            return None
+        return json.loads(row["approval_payload"])
+
+    def set_repo_cooldown(self, repo: str, reason: str, until: float):
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO repo_flags(repo, reason, until) VALUES(?,?,?)",
+                            (repo, reason, until))
+            self.db.commit()
+
+    def repo_flagged(self, repo: str) -> bool:
+        with self.lock:
+            row = self.db.execute("SELECT 1 FROM repo_flags WHERE repo=? AND until>?", (repo, time.time())).fetchone()
+            return row is not None
 
     def seen(self, key: str) -> bool:
         with self.lock:

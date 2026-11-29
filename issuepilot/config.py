@@ -1,58 +1,89 @@
 from __future__ import annotations
-import os
-from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
+
 import yaml
-from dotenv import load_dotenv
-
-load_dotenv()
-
-
-def _b(name: str, default: str) -> bool:
-    return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-@dataclass
-class Settings:
-    github_token: str = ""
-    groq_api_key: str = ""
-    model: str = "llama-3.1-8b-instant"
-    dry_run: bool = True
-    max_prs_per_day: int = 3
-    workers: int = 3
-    max_fix_attempts: int = 3
-    max_review_rounds: int = 5
-    run_tests: bool = False
-    max_context_chars: int = 24000
-    workspace: Path = Path("./workspace")
-    db_path: Path = Path("./issuepilot.db")
-    profile: dict = field(default_factory=dict)
+class ProfileConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = ""
+    summary: str = ""
+    languages: list[str] = Field(default_factory=lambda: ["Python"])
+    topics: list[str] = Field(default_factory=list)
+    min_stars: int = Field(default=1000, ge=0)
+    max_issue_comments: int = Field(default=8, ge=0)
+    labels: list[str] = Field(default_factory=lambda: ["good first issue", "help wanted"])
+    seed_repos: list[str] = Field(default_factory=list)
+    blocklist: list[str] = Field(default_factory=list)
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+        populate_by_name=True,
+    )
+
+    github_token: str = Field(default="", validation_alias="GITHUB_TOKEN")
+    groq_api_key: str = Field(default="", validation_alias="GROQ_API_KEY")
+    model: str = Field(default="llama-3.1-8b-instant", validation_alias="GROQ_MODEL")
+    review_model: str = Field(default="", validation_alias="REVIEW_MODEL")
+    dry_run: bool = Field(default=True, validation_alias="DRY_RUN")
+    approval_required: bool = Field(default=True, validation_alias="APPROVAL_REQUIRED")
+    max_prs_per_day: int = Field(default=3, ge=1, validation_alias="MAX_PRS_PER_DAY")
+    workers: int = Field(default=3, ge=1, le=10, validation_alias="WORKERS")
+    max_fix_attempts: int = Field(default=3, ge=1, le=5, validation_alias="MAX_FIX_ATTEMPTS")
+    max_review_rounds: int = Field(default=5, ge=0, le=10, validation_alias="MAX_REVIEW_ROUNDS")
+    max_changed_files: int = Field(default=5, ge=1, le=20, validation_alias="MAX_CHANGED_FILES")
+    max_changed_lines: int = Field(default=150, ge=1, le=1000, validation_alias="MAX_CHANGED_LINES")
+    min_review_confidence: float = Field(default=0.8, ge=0, le=1, validation_alias="MIN_REVIEW_CONFIDENCE")
+    min_issue_age_hours: int = Field(default=24, ge=0, le=8760, validation_alias="MIN_ISSUE_AGE_HOURS")
+    run_tests: bool = Field(default=False, validation_alias="RUN_TESTS")
+    max_context_chars: int = Field(default=24000, ge=3000, le=100000, validation_alias="MAX_CONTEXT_CHARS")
+    workspace: Path = Field(default=Path("./workspace"), validation_alias="WORKSPACE")
+    db_path: Path = Field(default=Path("./issuepilot.db"), validation_alias="DB_PATH")
+    allowlist_path: Path = Field(default=Path("./allowlist.yaml"), validation_alias="ALLOWLIST_PATH")
+    kill_switch: str = Field(default="", validation_alias="KILL_SWITCH")
+    kill_switch_file: Path | None = Field(default=None, validation_alias="KILL_SWITCH_FILE")
+    profile: dict[str, Any] = Field(default_factory=dict, exclude=True)
+
+    @field_validator("workspace", "db_path", "allowlist_path", mode="after")
+    @classmethod
+    def resolve_paths(cls, value: Path) -> Path:
+        return value.resolve()
+
+    @field_validator("kill_switch_file", mode="after")
+    @classmethod
+    def resolve_kill_switch_path(cls, value: Path | None) -> Path | None:
+        return value.resolve() if value else None
+
+    @model_validator(mode="after")
+    def require_model_name(self) -> Settings:
+        if not self.model.strip():
+            raise ValueError("GROQ_MODEL must not be empty")
+        return self
 
     @classmethod
-    def load(cls, profile_path: str = "profile.yaml") -> "Settings":
-        prof = {}
-        p = Path(profile_path)
-        if p.exists():
-            prof = yaml.safe_load(p.read_text()) or {}
-        s = cls(
-            github_token=os.getenv("GITHUB_TOKEN", ""),
-            groq_api_key=os.getenv("GROQ_API_KEY", ""),
-            model=os.getenv("GROQ_MODEL", "llama-3.1-8b-instant"),
-            dry_run=_b("DRY_RUN", "true"),
-            max_prs_per_day=int(os.getenv("MAX_PRS_PER_DAY", "3")),
-            workers=int(os.getenv("WORKERS", "3")),
-            max_fix_attempts=int(os.getenv("MAX_FIX_ATTEMPTS", "3")),
-            max_review_rounds=int(os.getenv("MAX_REVIEW_ROUNDS", "5")),
-            run_tests=_b("RUN_TESTS", "false"),
-            max_context_chars=int(os.getenv("MAX_CONTEXT_CHARS", "24000")),
-            workspace=Path(os.getenv("WORKSPACE", "./workspace")).resolve(),
-            db_path=Path(os.getenv("DB_PATH", "./issuepilot.db")).resolve(),
-            profile=prof,
-        )
-        s.workspace.mkdir(parents=True, exist_ok=True)
-        return s
+    def load(cls, profile_path: str = "profile.yaml") -> Settings:
+        path = Path(profile_path)
+        raw: Any = yaml.safe_load(path.read_text(encoding="utf-8")) if path.exists() else {}
+        profile = ProfileConfig.model_validate(raw or {}).model_dump()
+        settings = cls(profile=profile)
+        settings.workspace.mkdir(parents=True, exist_ok=True)
+        settings.db_path.parent.mkdir(parents=True, exist_ok=True)
+        return settings
 
-    def validate(self) -> None:
-        missing = [k for k, v in (("GITHUB_TOKEN", self.github_token), ("GROQ_API_KEY", self.groq_api_key)) if not v]
+    def validate_credentials(self) -> None:
+        missing = [name for name, value in (("GITHUB_TOKEN", self.github_token),
+                                             ("GROQ_API_KEY", self.groq_api_key)) if not value]
         if missing:
             raise SystemExit(f"Missing env vars: {', '.join(missing)} (copy .env.example to .env)")
+
+    def validate(self) -> None:
+        self.validate_credentials()

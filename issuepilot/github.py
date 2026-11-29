@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio, base64, logging, time
 import re
+from typing import Callable
 from urllib.parse import quote
 import httpx
 
@@ -21,6 +22,15 @@ class GitHub:
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "issuepilot"})
         self._me: dict | None = None
         self._search_lock = asyncio.Lock()
+        self._write_guard: Callable[[str], None] | None = None
+
+    def set_write_guard(self, guard: Callable[[str], None]) -> None:
+        self._write_guard = guard
+
+    def _assert_write_allowed(self, repo: str) -> None:
+        if self._write_guard is None:
+            raise GitHubError("GitHub write blocked because no safety guard is configured")
+        self._write_guard(repo)
 
     async def close(self):
         await self.http.aclose()
@@ -117,42 +127,53 @@ class GitHub:
             tree_sha = entry["sha"]
         return None
 
-    async def create_blob(self, full: str, content: str) -> dict:
+    async def create_blob(self, full: str, content: str, *, policy_repo: str | None = None) -> dict:
+        self._assert_write_allowed(policy_repo or full)
         return await self._req("POST", f"/repos/{full}/git/blobs",
                                json={"content": content, "encoding": "utf-8"})
 
-    async def create_tree(self, full: str, base_tree: str, entries: list[dict]) -> dict:
+    async def create_tree(self, full: str, base_tree: str, entries: list[dict], *,
+                          policy_repo: str | None = None) -> dict:
+        self._assert_write_allowed(policy_repo or full)
         return await self._req("POST", f"/repos/{full}/git/trees",
                                json={"base_tree": base_tree, "tree": entries})
 
-    async def create_commit(self, full: str, message: str, tree: str, parent: str) -> dict:
+    async def create_commit(self, full: str, message: str, tree: str, parent: str, *,
+                            policy_repo: str | None = None) -> dict:
+        self._assert_write_allowed(policy_repo or full)
         return await self._req("POST", f"/repos/{full}/git/commits",
                                json={"message": message, "tree": tree, "parents": [parent]})
 
-    async def create_ref(self, full: str, branch: str, sha: str) -> dict:
+    async def create_ref(self, full: str, branch: str, sha: str, *,
+                         policy_repo: str | None = None) -> dict:
+        self._assert_write_allowed(policy_repo or full)
         return await self._req("POST", f"/repos/{full}/git/refs",
                                json={"ref": f"refs/heads/{branch}", "sha": sha})
 
-    async def update_ref(self, full: str, branch: str, sha: str) -> dict:
+    async def update_ref(self, full: str, branch: str, sha: str, *,
+                         policy_repo: str | None = None) -> dict:
+        self._assert_write_allowed(policy_repo or full)
         return await self._req("PATCH", f"/repos/{full}/git/refs/heads/{quote(branch, safe='')}",
                                json={"sha": sha, "force": False})
 
     async def commit_files(self, full: str, base_sha: str, branch: str, message: str,
-                           changes: dict[str, str], *, create_branch: bool) -> dict:
+                           changes: dict[str, str], *, create_branch: bool,
+                           policy_repo: str | None = None) -> dict:
+        self._assert_write_allowed(policy_repo or full)
         base_commit = await self.get_commit(full, base_sha)
         base_tree = base_commit["tree"]["sha"]
         entries = []
         for path, content in changes.items():
             old = await self.get_tree_entry(full, base_tree, path)
-            blob = await self.create_blob(full, content)
+            blob = await self.create_blob(full, content, policy_repo=policy_repo)
             entries.append({"path": path, "mode": old["mode"] if old else "100644",
                             "type": "blob", "sha": blob["sha"]})
-        tree = await self.create_tree(full, base_tree, entries)
-        commit = await self.create_commit(full, message, tree["sha"], base_sha)
+        tree = await self.create_tree(full, base_tree, entries, policy_repo=policy_repo)
+        commit = await self.create_commit(full, message, tree["sha"], base_sha, policy_repo=policy_repo)
         if create_branch:
-            await self.create_ref(full, branch, commit["sha"])
+            await self.create_ref(full, branch, commit["sha"], policy_repo=policy_repo)
         else:
-            await self.update_ref(full, branch, commit["sha"])
+            await self.update_ref(full, branch, commit["sha"], policy_repo=policy_repo)
         return commit
 
     async def ensure_fork(self, full: str) -> dict:
@@ -164,6 +185,7 @@ class GitHub:
                 return fork
         except GitHubError:
             pass
+        self._assert_write_allowed(full)
         await self._req("POST", f"/repos/{full}/forks")
         for _ in range(30):
             await asyncio.sleep(3)
@@ -174,6 +196,7 @@ class GitHub:
         raise GitHubError("fork did not become ready")
 
     async def create_pr(self, base_repo: str, head: str, base: str, title: str, body: str) -> dict:
+        self._assert_write_allowed(base_repo)
         return await self._req("POST", f"/repos/{base_repo}/pulls", json={
             "title": title, "head": head, "base": base, "body": body, "maintainer_can_modify": True})
 
@@ -192,5 +215,10 @@ class GitHub:
     async def issue_comments(self, full: str, n: int) -> list[dict]:
         return await self._req("GET", f"/repos/{full}/issues/{n}/comments", params={"per_page": 100})
 
+    async def issue_timeline(self, full: str, n: int) -> list[dict]:
+        return await self._req("GET", f"/repos/{full}/issues/{n}/timeline",
+                               headers={"Accept": "application/vnd.github+json"})
+
     async def comment(self, full: str, n: int, body: str) -> dict:
+        self._assert_write_allowed(full)
         return await self._req("POST", f"/repos/{full}/issues/{n}/comments", json={"body": body})

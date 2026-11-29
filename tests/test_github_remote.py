@@ -1,10 +1,19 @@
 import asyncio
 from unittest.mock import AsyncMock
-from issuepilot.github import GitHub
+import pytest
+from issuepilot.github import GitHub, GitHubError
+
+
+def test_write_guard_is_required_before_any_remote_write():
+    github = GitHub.__new__(GitHub)
+    github._write_guard = None
+    with pytest.raises(GitHubError, match="no safety guard"):
+        github._assert_write_allowed("owner/repo")
 
 
 def test_remote_commit_preserves_file_mode_and_creates_branch():
     github = GitHub.__new__(GitHub)
+    github.set_write_guard(lambda repo: None)
     github.get_commit = AsyncMock(return_value={"tree": {"sha": "base-tree"}})
     github.get_tree_entry = AsyncMock(side_effect=[{"mode": "100755"}, None])
     github.create_blob = AsyncMock(side_effect=[{"sha": "edited-blob"}, {"sha": "new-blob"}])
@@ -23,6 +32,7 @@ def test_remote_commit_preserves_file_mode_and_creates_branch():
     github.create_tree.assert_awaited_once_with("user/repo", "base-tree", [
         {"path": "scripts/check.sh", "mode": "100755", "type": "blob", "sha": "edited-blob"},
         {"path": "tests/new.py", "mode": "100644", "type": "blob", "sha": "new-blob"},
-    ])
-    github.create_ref.assert_awaited_once_with("user/repo", "issuepilot/issue-1-test", "new-commit")
+    ], policy_repo=None)
+    github.create_ref.assert_awaited_once_with(
+        "user/repo", "issuepilot/issue-1-test", "new-commit", policy_repo=None)
     github.update_ref.assert_not_awaited()

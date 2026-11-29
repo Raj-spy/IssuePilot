@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio, json, logging, re
 from groq import AsyncGroq, RateLimitError, APIStatusError, APIConnectionError
+from pydantic import BaseModel
 from .config import Settings
 
 log = logging.getLogger("llm")
@@ -15,14 +16,15 @@ class LLM:
         self.sem = asyncio.Semaphore(concurrency)
 
     async def chat(self, system: str, user: str, *, json_mode: bool = False,
-                   temperature: float = 0.2, max_tokens: int = 2048) -> str:
-        reasoning = self.model.startswith(("openai/gpt-oss", "qwen/"))
-        kw = dict(model=self.model, temperature=temperature,
+                   temperature: float = 0.2, max_tokens: int = 2048, model: str | None = None) -> str:
+        selected_model = model or self.model
+        reasoning = selected_model.startswith(("openai/gpt-oss", "qwen/"))
+        kw = dict(model=selected_model, temperature=temperature,
                   max_tokens=max_tokens + (2000 if reasoning else 0),
                   messages=[{"role": "system", "content": system}, {"role": "user", "content": user}])
         if json_mode:
             kw["response_format"] = {"type": "json_object"}
-        if self.model.startswith("openai/gpt-oss"):
+        if selected_model.startswith("openai/gpt-oss"):
             kw["reasoning_effort"] = "low"
         for attempt in range(6):
             try:
@@ -45,9 +47,11 @@ class LLM:
                 await asyncio.sleep(2 ** attempt)
         raise RuntimeError("LLM call failed after retries")
 
-    async def json(self, system: str, user: str, **kw) -> dict:
-        raw = await self.chat(system + "\nRespond with a single valid JSON object only.", user, json_mode=True, **kw)
-        return parse_json(raw)
+    async def json(self, system: str, user: str, *, schema: type[BaseModel],
+                   model: str | None = None, **kw) -> dict:
+        raw = await self.chat(system + "\nRespond with a single valid JSON object only.", user,
+                              json_mode=True, model=model, **kw)
+        return schema.model_validate(parse_json(raw)).model_dump()
 
 
 def parse_json(raw: str) -> dict:

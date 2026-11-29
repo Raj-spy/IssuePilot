@@ -12,6 +12,8 @@ def main() -> None:
     sub.add_parser("discover", help="list issues that match your profile (no changes made)")
     f = sub.add_parser("fix", help="solve ONE specific issue (best way to test)")
     f.add_argument("repo"), f.add_argument("issue", type=int)
+    approval = sub.add_parser("approve", help="publish a prepared task after human review")
+    approval.add_argument("task_id", help="task identifier OWNER/REPO#ISSUE")
     sub.add_parser("cycle", help="one full cycle: reviews -> discovery -> parallel fixes")
     r = sub.add_parser("run", help="run cycles forever")
     r.add_argument("--interval", type=int, default=30, help="minutes between cycles")
@@ -36,6 +38,8 @@ def main() -> None:
                     print(f"{c.score:>4.0f}/10  {c.repo}#{c.number}  {c.title}\n          {c.url}\n          {c.reason}")
             elif a.cmd == "fix":
                 await o.fix_one(a.repo, a.issue)
+            elif a.cmd == "approve":
+                await o.approve(a.task_id)
             elif a.cmd == "cycle":
                 await o.cycle()
             elif a.cmd == "run":

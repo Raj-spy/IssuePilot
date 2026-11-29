@@ -44,11 +44,12 @@ flowchart TD
 |---|---|
 | CLI and settings | Loads environment variables and [profile.yaml](./profile.yaml); exposes the commands below. |
 | Discovery | Searches repositories and open issues, checks contribution-policy documents, and ranks issues against the profile. |
-| Orchestrator | Runs one issue per worker, enforces the configured PR cap, coordinates review and discovery cycles, and records outcomes. |
-| GitHub client | Uses GitHub REST and Git Data APIs for search, file reads, refs, commits, forks, pull requests, and comments. |
-| Fixer | Builds a repository brief, searches for candidate files, asks the LLM for a JSON patch, applies it in memory, and performs supported syntax checks. |
-| SQLite store | Tracks issue claims, task status, PR metadata, review rounds, and feedback already processed. |
-| Review processor | Polls open PRs, triages new feedback, and can prepare a remote follow-up commit or a text response. |
+| Safety policy | Enforces repository allowlisting, kill switch, policy-document checks, issue eligibility, patch limits, and write authorization. |
+| Orchestrator | Runs bounded issue workers, enforces the configured PR cap, coordinates approvals and review cycles, and records outcomes. |
+| GitHub client | Uses GitHub REST and Git Data APIs for search, file reads, refs, commits, forks, pull requests, and comments; writes require the safety guard. |
+| Fixer | Builds a repository brief, searches for candidate files, asks the LLM for a JSON patch, applies it in memory, runs deterministic scope checks, and asks for an adversarial review. |
+| SQLite store | Tracks issue claims, task status, pending approval payloads, PR metadata, review rounds, and feedback already processed. |
+| Review processor | Polls open PRs, triages new feedback, and stages follow-up commits or text responses for approval by default. |
 | Groq client | Sends discovery, patch, PR-description, and review-triage requests to the configured model. |
 
 ### Issue-to-PR flow
@@ -70,14 +71,15 @@ sequenceDiagram
     Agent->>LLM: Request brief, relevant files, and patch JSON
     Agent->>GH: Fetch only selected file contents
     Agent->>LLM: Propose edits using fetched content
-    Agent->>Agent: Apply edits in memory; syntax-check supported files
+    Agent->>Agent: Apply edits; deterministic scope and syntax checks
+    Agent->>LLM: Adversarial review of proposed diff
     alt DRY_RUN=true
         Agent->>DB: Record dry_run_done
         Agent->>User: Save unified diff under workspace/patches
     else DRY_RUN=false
-        Agent->>GH: Ensure fork; create blobs, tree, commit, and branch
-        Agent->>GH: Open pull request with AI disclosure
-        Agent->>DB: Record PR URL, branch, and status
+        Agent->>DB: Store pending changes by default
+        User->>CLI: approve OWNER/REPO#ISSUE
+        CLI->>GH: Create fork branch, commit, and pull request
         GH->>CI: Run repository-configured pull request checks
     end
 ```
@@ -89,11 +91,14 @@ At the start of each `cycle`, IssuePilot checks known open PRs:
 1. Fetches reviews, inline comments, and conversation comments.
 2. Uses the SQLite `seen` table to ignore feedback items already processed.
 3. Asks the LLM to classify new feedback as `fix`, `reply`, or `ignore`.
-4. For `fix`, fetches the PR's changed files and head commit, generates a patch, then updates the fork branch through the Git Data API.
-5. For `reply`, posts the proposed response. For `ignore`, records the feedback as seen.
-6. Stops automatic code-update rounds at `MAX_REVIEW_ROUNDS`.
+4. For `fix`, fetches the PR's changed files and head commit, generates a patch, and stages it for approval by default.
+5. For `reply`, stages the proposed response for approval by default. For `ignore`, records the feedback as seen.
+6. Stops automatic code-update rounds at `MAX_REVIEW_ROUNDS`. In explicitly enabled autonomous mode, code updates and replies can be published without per-action approval.
 
 The review process is polling-based. It does not currently consume webhooks or monitor CI failures.
+
+For the detailed control boundaries and operating procedures, see [Safety Model](./docs/SAFETY.md) and
+[Operator Runbook](./docs/RUNBOOK.md). The ranked implementation gaps are tracked in [Repository Audit](./docs/AUDIT.md).
 
 ## Remote repository model
 
@@ -133,6 +138,7 @@ IssuePilot also reads developer skills, topics, repository seeds, labels, and bl
 |---|---|
 | `python -m issuepilot discover` | Search and rank issues. Read-only; does not create patches or PRs. |
 | `python -m issuepilot fix OWNER/REPO 123` | Work on one issue. Writes a local diff in dry-run mode or creates a PR in live mode. |
+| `python -m issuepilot approve OWNER/REPO#123` | Publish a prepared PR or reviewer action after inspecting it. Requires `DRY_RUN=false` and repository authorization. |
 | `python -m issuepilot cycle` | Process PR feedback, discover issues, and run agents for fresh candidates. |
 | `python -m issuepilot run --interval 30` | Repeat cycles, sleeping the specified number of minutes between cycles. |
 | `python -m issuepilot reviews` | Process reviewer feedback on tracked open PRs once. |
@@ -140,11 +146,16 @@ IssuePilot also reads developer skills, topics, repository seeds, labels, and bl
 
 ### Safe operating sequence
 
-1. Start with `DRY_RUN=true` and run `python -m issuepilot fix OWNER/REPO 123`.
+1. Keep `DRY_RUN=true` and run `python -m issuepilot fix OWNER/REPO 123`.
 2. Inspect the generated diff under `workspace/patches`.
-3. Only when ready to create a real remote branch and PR, set `DRY_RUN=false` and run `fix` on a fresh issue.
-4. Check `python -m issuepilot status` for the resulting PR URL, then monitor that PR's CI and human review.
-5. Use `cycle` or `run` only after verifying single-issue behavior; those commands can act on discovered issues automatically.
+3. Before allowing writes, confirm maintainer opt-in and add the repository to `allowlist.yaml` with `maintainer_opt_in: true`. The checked-in allowlist is empty, so repositories are not authorized by default.
+4. Set `DRY_RUN=false` and keep `APPROVAL_REQUIRED=true`, then run `fix` on a fresh issue. IssuePilot saves a diff and PR preview and stores a pending approval; it does not publish yet.
+5. Inspect both files under `workspace/patches`, then run `python -m issuepilot approve OWNER/REPO#ISSUE`. This performs GitHub writes after rechecking authorization and policy documents.
+6. Check `python -m issuepilot status` for the resulting PR URL, then monitor that PR's CI and human review.
+7. Use `cycle` or `run` only after verifying single-issue behavior; those commands can act on discovered issues automatically.
+
+Unattended publication requires all of these explicit opt-ins: the repository entry has `autonomous: true`,
+`APPROVAL_REQUIRED=false`, and `DRY_RUN=false`. This removes the per-action human approval gate and is not recommended.
 
 `discover` is always read-only. The `[mode]` banner reflects the configured mode for commands that can perform work.
 
@@ -159,6 +170,7 @@ defaults are in [profile.yaml](./profile.yaml).
 | `GROQ_API_KEY` | — | Groq API authentication. Required except for `status`. |
 | `GROQ_MODEL` | `llama-3.1-8b-instant` | Model used for discovery and agent decisions. |
 | `DRY_RUN` | `true` | When true, save a diff without creating a fork branch or PR. |
+| `APPROVAL_REQUIRED` | `true` | Stage proposed PRs and reviewer actions for a human `approve` command. |
 | `MAX_PRS_PER_DAY` | `3` | Maximum PR count allowed by the local store's rolling 24-hour check. |
 | `WORKERS` | `3` | Maximum issue agents running concurrently. |
 | `MAX_FIX_ATTEMPTS` | `3` | Patch-generation and validation attempts per task. |
@@ -167,11 +179,29 @@ defaults are in [profile.yaml](./profile.yaml).
 | `RUN_TESTS` | `false` | Deprecated in remote mode; repository tests are not run locally. |
 | `WORKSPACE` | `./workspace` | Local output directory for dry-run diffs. |
 | `DB_PATH` | `./issuepilot.db` | SQLite state database. |
+| `ALLOWLIST_PATH` | `./allowlist.yaml` | YAML policy file; live writes require maintainer opt-in for the repository. |
+| `KILL_SWITCH` | `false` | Set to `true` or to an existing sentinel-file path to disable guarded GitHub writes. |
+| `KILL_SWITCH_FILE` | — | Optional existing file whose presence disables guarded GitHub writes. |
+| `MIN_ISSUE_AGE_HOURS` | `24` | Minimum issue age before an issue is eligible. |
+| `MIN_REVIEW_CONFIDENCE` | `0.8` | Minimum adversarial-review confidence for a patch to pass. |
+| `MAX_CHANGED_FILES` | `5` | Maximum number of files allowed in a proposed patch. |
+| `MAX_CHANGED_LINES` | `150` | Maximum number of changed lines allowed in a proposed patch. |
+| `REVIEW_MODEL` | — | Optional model override for adversarial patch review. |
+
+Example explicit maintainer opt-in:
+
+```yaml
+repositories:
+  owner/repo:
+    maintainer_opt_in: true
+    autonomous: false
+```
 
 ## State and task outcomes
 
 The SQLite `tasks` table uses `(repo, issue)` as its unique key. Common statuses are `working`, `queued`, `skipped`,
-`error`, `dry_run_done`, `pr_open`, `merged`, and `closed`. The `seen` table deduplicates PR feedback.
+`failed`, `dry_run_done`, `pr_open`, `merged`, and `closed`. Pending approval payloads are persisted locally so the
+`approve` command can publish the reviewed patch. The `seen` table deduplicates PR feedback.
 
 Current behavior to be aware of:
 
@@ -183,7 +213,12 @@ Current behavior to be aware of:
 
 ## Safety and limitations
 
-- Dry-run is enabled by default. Live mode can create a fork branch and submit a PR.
+- Dry-run is enabled by default and the allowlist starts empty. Setting `DRY_RUN=false` alone does not authorize
+  writes: the repository must have maintainer opt-in, the kill switch must be inactive, and writes require explicit
+  approval unless autonomous mode is deliberately enabled.
+- Patch guards are deterministic but heuristic: imports, dependency manifests, CI/config paths, credentials, unsafe
+  operations, test weakening, and oversized changes are restricted. A guard may reject a legitimate fix; it is not a
+  substitute for sandboxed execution or security review.
 - Discovery's AI-contribution policy check is a text-pattern filter, not a definitive policy interpretation.
 - LLM output is untrusted input. Edits are path-checked, must match fetched content unambiguously, and are validated only
   for supported file syntax before commit.

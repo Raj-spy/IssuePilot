@@ -1,0 +1,6 @@
+# Add a repository only after its maintainers have explicitly opted in.
+# Set autonomous: true only when unattended PR creation has also been approved.
+repositories: {}
+blocked_repositories: []
+blocked_organizations: []
+blocked_users: []
