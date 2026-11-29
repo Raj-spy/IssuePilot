@@ -18,6 +18,11 @@ def main() -> None:
     f.add_argument("repo"), f.add_argument("issue", type=int)
     approval = sub.add_parser("approve", help="publish a prepared task after human review")
     approval.add_argument("task_id", help="task identifier OWNER/REPO#ISSUE")
+    retry = sub.add_parser("retry", help="retry an eligible failed or deferred issue")
+    retry.add_argument("repo", nargs="?")
+    retry.add_argument("issue", nargs="?", type=int)
+    retry.add_argument("--all-retryable", action="store_true",
+                       help="retry all tasks whose retry time has arrived")
     cycle = sub.add_parser("cycle", help="one full cycle: reviews -> discovery -> parallel fixes")
     cycle.add_argument("--yes-live", action="store_true",
                        help="acknowledge live processing of discovered issues")
@@ -29,6 +34,11 @@ def main() -> None:
     sub.add_parser("status", help="show all tasks")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
+    if a.cmd == "retry":
+        if a.all_retryable and (a.repo is not None or a.issue is not None):
+            ap.error("retry --all-retryable cannot be combined with repo/issue")
+        if not a.all_retryable and (a.repo is None or a.issue is None):
+            ap.error("retry requires OWNER/REPO ISSUE or --all-retryable")
 
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s", datefmt="%H:%M:%S")
@@ -54,6 +64,11 @@ def main() -> None:
                 await o.fix_one(a.repo, a.issue)
             elif a.cmd == "approve":
                 await o.approve(a.task_id)
+            elif a.cmd == "retry":
+                if a.all_retryable:
+                    await o.retry_all()
+                else:
+                    await o.retry_one(a.repo, a.issue)
             elif a.cmd == "cycle":
                 await o.cycle()
             elif a.cmd == "run":

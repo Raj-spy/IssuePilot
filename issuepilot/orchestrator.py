@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from .config import Settings
 from .discovery import Candidate, discover
 from .fixer import analyze, solve
 from .github import GitHub
-from .llm import LLM
+from .llm import LLM, LLMOutputError, LLMRateLimitError
 from .pr_quality import build_pr_description, validate_pr_description
 from .reviewer import review_pass
 from .safety import (
@@ -22,6 +23,7 @@ from .safety import (
 from .store import Store
 
 log = logging.getLogger("orchestrator")
+RATE_LIMIT_RETRY_DELAY_SECONDS = 60
 
 class Orchestrator:
     def __init__(self, s: Settings):
@@ -67,7 +69,7 @@ class Orchestrator:
             res = await solve(s, self.gh, self.llm, repo, ref, task, brief=brief)
             if not res.ok:
                 log.info("%s gave up: %s", tag, res.reason)
-                self.store.update(repo, n, status="skipped", note=res.reason)
+                self.store.update(repo, n, status="abstained", note=res.reason)
                 return
 
             self.store.update(repo, n, status="patched")
@@ -101,6 +103,13 @@ class Orchestrator:
                          tag, repo, n)
                 return
             await self._publish_new_pr(repo, n, base, ref, branch, res.pr_title, body, res.changes, res.summary)
+        except LLMRateLimitError as e:
+            retry_at = time.time() + RATE_LIMIT_RETRY_DELAY_SECONDS
+            log.warning("%s rate limited; retry available after %.0f", tag, retry_at)
+            self.store.update(repo, n, status="rate_limited", next_retry_at=retry_at, note=str(e)[:300])
+        except LLMOutputError as e:
+            log.info("%s abstained because model output was invalid: %s", tag, e)
+            self.store.update(repo, n, status="abstained", note=str(e)[:300])
         except SafetyViolation as e:
             log.info("%s blocked by safety policy: %s", tag, e)
             self.store.update(repo, n, status="skipped", note=str(e)[:300])
@@ -197,6 +206,17 @@ class Orchestrator:
             raise SafetyViolation(policy.reason)
         it = await self.gh.get_issue(repo, number)
         await self.run_candidates([Candidate(repo, number, it["title"], it.get("body") or "", it["html_url"])])
+
+    async def retry_one(self, repo: str, number: int) -> None:
+        if not self.store.reset_for_retry(repo, number):
+            raise ValueError(f"{repo}#{number} is not due and retryable")
+        await self.fix_one(repo, number)
+
+    async def retry_all(self) -> None:
+        for task in self.store.retryable_tasks():
+            repo, issue = task["repo"], task["issue"]
+            if self.store.reset_for_retry(repo, issue):
+                await self.fix_one(repo, issue)
 
     async def cycle(self) -> None:
         await review_pass(self)

@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS repo_flags(
 """
 MIGRATION_COLUMNS = {
     "approval_payload": "TEXT",
+    "next_retry_at": "REAL",
 }
 
 
@@ -34,6 +35,8 @@ class TaskStatus(StrEnum):
     CLOSED = "closed"
     ABANDONED = "abandoned"
     FAILED = "failed"
+    RATE_LIMITED = "rate_limited"
+    ABSTAINED = "abstained"
     QUEUED = "queued"
     SKIPPED = "skipped"
     DRY_RUN_DONE = "dry_run_done"
@@ -44,19 +47,23 @@ class InvalidTaskTransition(Exception):
 
 
 TRANSITIONS = {
-    "claimed": {"analyzing", "queued", "skipped", "failed"},
-    "analyzing": {"patched", "skipped", "failed"},
-    "patched": {"validated", "failed"},
-    "validated": {"reviewed", "dry_run_done", "failed"},
-    "reviewed": {"awaiting_approval", "pr_open", "dry_run_done", "failed"},
+    "claimed": {"analyzing", "queued", "skipped", "failed", "rate_limited", "abstained"},
+    "analyzing": {"patched", "skipped", "failed", "rate_limited", "abstained"},
+    "patched": {"validated", "failed", "rate_limited", "abstained"},
+    "validated": {"reviewed", "dry_run_done", "failed", "rate_limited", "abstained"},
+    "reviewed": {
+        "awaiting_approval", "pr_open", "dry_run_done", "failed", "rate_limited", "abstained"
+    },
     "awaiting_approval": {"pr_open", "abandoned", "failed"},
     "pr_open": {"awaiting_approval", "merged", "closed", "abandoned"},
-    "queued": {"claimed", "abandoned", "failed"},
-    "working": {"analyzing", "queued", "skipped", "failed"},
+    "queued": {"claimed", "abandoned", "failed", "rate_limited", "abstained"},
+    "working": {"analyzing", "queued", "skipped", "failed", "rate_limited", "abstained"},
     "error": {"claimed", "abandoned"},
     "skipped": {"claimed", "abandoned"},
     "dry_run_done": {"claimed", "abandoned"},
-    "failed": {"claimed", "abandoned"},
+    "failed": {"claimed", "abandoned", "queued"},
+    "rate_limited": {"claimed", "abandoned", "queued"},
+    "abstained": {"claimed", "abandoned", "queued"},
     "closed": {"claimed", "abandoned"},
     "merged": set(),
     "abandoned": set(),
@@ -89,12 +96,20 @@ class Store:
                 self.db.commit()
                 return True
             except sqlite3.IntegrityError:
-                return False
+                now = time.time()
+                cursor = self.db.execute(
+                    "UPDATE tasks SET status=?,title=?,note=NULL,next_retry_at=NULL,updated=? "
+                    "WHERE repo=? AND issue=? AND status IN ('queued','rate_limited','abstained','failed') "
+                    "AND (next_retry_at IS NULL OR next_retry_at<=?)",
+                    (TaskStatus.CLAIMED, title, now, repo, issue, now),
+                )
+                self.db.commit()
+                return cursor.rowcount == 1
 
     def update(self, repo: str, issue: int, **fields):
         fields["updated"] = time.time()
         allowed = {"title", "status", "branch", "fork", "pr_number", "pr_url", "rounds", "note",
-                   "approval_payload"}
+                   "approval_payload", "next_retry_at"}
         invalid = set(fields) - allowed - {"updated"}
         if invalid:
             raise ValueError(f"unsupported task fields: {', '.join(sorted(invalid))}")
@@ -122,6 +137,27 @@ class Store:
     def all(self):
         with self.lock:
             return self.db.execute("SELECT * FROM tasks ORDER BY updated DESC").fetchall()
+
+    def reset_for_retry(self, repo: str, issue: int, *, now: float | None = None) -> bool:
+        retry_time = time.time() if now is None else now
+        with self.lock:
+            cursor = self.db.execute(
+                "UPDATE tasks SET status='queued',next_retry_at=NULL,note='manual retry requested',updated=? "
+                "WHERE repo=? AND issue=? AND status IN ('rate_limited','abstained','failed','queued') "
+                "AND (next_retry_at IS NULL OR next_retry_at<=?)",
+                (retry_time, repo, issue, retry_time),
+            )
+            self.db.commit()
+            return cursor.rowcount == 1
+
+    def retryable_tasks(self, *, now: float | None = None):
+        retry_time = time.time() if now is None else now
+        with self.lock:
+            return self.db.execute(
+                "SELECT * FROM tasks WHERE status IN ('rate_limited','abstained','failed','queued') "
+                "AND (next_retry_at IS NULL OR next_retry_at<=?) ORDER BY updated",
+                (retry_time,),
+            ).fetchall()
 
     def prs_today(self) -> int:
         since = time.time() - 86400
