@@ -152,17 +152,23 @@ class LLM:
             corrective_instruction = ""
             if attempt:
                 corrective_instruction = (
-                    "\nThe previous response was empty, invalid JSON, or did not match the schema. "
-                    "Return a complete valid JSON object matching the schema exactly."
+                    f"\nThe previous response was invalid: {last_error}. "
+                    "Do not call tools. Return a complete valid JSON object matching the schema exactly."
                 )
-            raw = await self.chat(
-                prompt_system + corrective_instruction,
-                user,
-                json_mode=True,
-                model=model,
-                max_tokens=output_budget,
-                temperature=temperature,
-            )
+            try:
+                raw = await self.chat(
+                    prompt_system + corrective_instruction,
+                    user,
+                    json_mode=True,
+                    model=model,
+                    max_tokens=output_budget,
+                    temperature=temperature,
+                )
+            except APIStatusError as exc:
+                if not _is_tool_use_failure(exc):
+                    raise
+                last_error = "model attempted a tool call instead of returning JSON"
+                continue
             try:
                 if not raw.strip():
                     raise ValueError("model returned empty content")
@@ -174,6 +180,17 @@ class LLM:
         raise LLMOutputError(
             f"LLM returned invalid structured output after {self.JSON_ATTEMPTS} attempts: {last_error}"
         )
+
+
+def _is_tool_use_failure(error: APIStatusError) -> bool:
+    if error.status_code != 400:
+        return False
+    body = error.body
+    if isinstance(body, dict):
+        detail = body.get("error")
+        if isinstance(detail, dict) and detail.get("code") == "tool_use_failed":
+            return True
+    return "tool_use_failed" in str(error).casefold()
 
 
 def _retry_delay(error: APIStatusError | None, attempt: int) -> float:

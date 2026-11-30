@@ -37,8 +37,8 @@ class NewFile(StrictModel):
 
 class PatchProposal(StrictModel):
     reasoning: str = Field(default="", max_length=2000)
-    edits: list[PatchEdit] = Field(default_factory=list, max_length=5)
-    new_files: list[NewFile] = Field(default_factory=list, max_length=5)
+    edits: list[PatchEdit] = Field(default_factory=list, max_length=20)
+    new_files: list[NewFile] = Field(default_factory=list, max_length=20)
     pr_title: str = Field(default="Fix issue", min_length=1, max_length=71)
     summary: str = Field(default="", max_length=2000)
     give_up_reason: str = Field(default="", max_length=1000)

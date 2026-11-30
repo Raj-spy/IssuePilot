@@ -215,7 +215,14 @@ async def solve(s: Settings, gh: GitHub, llm: LLM, repo: str, ref: str, task: st
             "previous_validation_feedback": feedback,
         })
         try:
-            data = await llm.json(PATCH_SYS, prompt, schema=PatchProposal, max_tokens=3000, temperature=0.1)
+            patch_system = (
+                f"{PATCH_SYS}\nThe configured patch scope permits at most "
+                f"{s.max_changed_files} changed files and {s.max_changed_lines} changed lines. "
+                "Do not exceed either limit."
+            )
+            data = await llm.json(
+                patch_system, prompt, schema=PatchProposal, max_tokens=3000, temperature=0.1
+            )
         except ValueError as e:
             feedback = str(e)
             continue
@@ -226,10 +233,6 @@ async def solve(s: Settings, gh: GitHub, llm: LLM, repo: str, ref: str, task: st
 
         try:
             changes = apply_remote_changes(original, data)
-            for path in (data.get("new_files") or []):
-                name = str(path.get("path", ""))
-                if name not in original and await gh.file_text(repo, name, ref=ref) is not None:
-                    raise EditError(f"new file already exists in repository: {name}")
         except EditError as e:
             feedback = f"edit could not be applied: {e}"
             log.info("attempt %d: %s", attempt, feedback)
@@ -240,6 +243,15 @@ async def solve(s: Settings, gh: GitHub, llm: LLM, repo: str, ref: str, task: st
         except SafetyViolation as e:
             feedback = f"deterministic patch-scope guard rejected the patch: {e}"
             log.warning("attempt %d: %s", attempt, feedback)
+            continue
+        try:
+            for path in (data.get("new_files") or []):
+                name = str(path.get("path", ""))
+                if name not in original and await gh.file_text(repo, name, ref=ref) is not None:
+                    raise EditError(f"new file already exists in repository: {name}")
+        except EditError as e:
+            feedback = f"edit could not be applied: {e}"
+            log.info("attempt %d: %s", attempt, feedback)
             continue
         err = R.validate_contents(changes)
         if err:

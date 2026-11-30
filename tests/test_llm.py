@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from groq import RateLimitError
+from groq import BadRequestError, RateLimitError
 
 from issuepilot.config import Settings
 from issuepilot.llm import LLM, LLMOutputError, LLMRateLimitError, TokenPerMinuteLimiter
@@ -46,6 +46,25 @@ def rate_limit_error(retry_after="0"):
     request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
     response = httpx.Response(429, headers={"Retry-After": retry_after}, request=request)
     return RateLimitError("rate limited", response=response, body=None)
+
+
+def tool_use_error():
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    body = {
+        "error": {
+            "message": "Tool choice is none, but model called a tool",
+            "code": "tool_use_failed",
+        }
+    }
+    response = httpx.Response(400, json=body, request=request)
+    return BadRequestError("tool call rejected", response=response, body=body)
+
+
+def bad_request_error():
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    body = {"error": {"message": "Invalid request", "code": "invalid_request_error"}}
+    response = httpx.Response(400, json=body, request=request)
+    return BadRequestError("invalid request", response=response, body=body)
 
 
 async def no_sleep(_seconds):
@@ -119,3 +138,33 @@ def test_repeated_invalid_output_raises_typed_error_not_validation_traceback(mon
 
     with pytest.raises(LLMOutputError, match="after 3 attempts"):
         asyncio.run(llm.json("Choose files", "issue", schema=FileSelection))
+
+
+def test_tool_use_bad_request_retries_as_invalid_model_output(monkeypatch):
+    monkeypatch.setattr("issuepilot.llm.asyncio.sleep", no_sleep)
+    llm = make_llm([tool_use_error(), '{"files":["src/app.py"]}'])
+
+    result = asyncio.run(llm.json("Choose files", "issue", schema=FileSelection))
+
+    assert result == {"files": ["src/app.py"]}
+    assert len(llm.client.chat.completions.calls) == 2
+    retry_system = llm.client.chat.completions.calls[1]["messages"][0]["content"].lower()
+    assert "do not call tools" in retry_system
+
+
+def test_repeated_tool_use_bad_request_raises_typed_output_error(monkeypatch):
+    monkeypatch.setattr("issuepilot.llm.asyncio.sleep", no_sleep)
+    llm = make_llm([tool_use_error()] * 3)
+
+    with pytest.raises(LLMOutputError, match="tool call instead of returning JSON"):
+        asyncio.run(llm.json("Choose files", "issue", schema=FileSelection))
+
+
+def test_unrelated_bad_request_is_not_converted_to_invalid_model_output(monkeypatch):
+    monkeypatch.setattr("issuepilot.llm.asyncio.sleep", no_sleep)
+    llm = make_llm([bad_request_error()])
+
+    with pytest.raises(BadRequestError, match="invalid request"):
+        asyncio.run(llm.json("Choose files", "issue", schema=FileSelection))
+
+    assert len(llm.client.chat.completions.calls) == 1
