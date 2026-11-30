@@ -51,7 +51,7 @@ def _github_retry_after(headers: httpx.Headers) -> float:
 class GitHub:
     def __init__(self, token: str):
         self.http = httpx.AsyncClient(
-            base_url="https://api.github.com", timeout=30,
+            base_url="https://api.github.com", timeout=httpx.Timeout(30.0, connect=10.0),
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "issuepilot"})
         self._me: dict | None = None
@@ -75,7 +75,21 @@ class GitHub:
         last_retry_after: float | None = None
         for attempt in range(MAX_GITHUB_ATTEMPTS):
             await self._wait_for_rate_limit()
-            r = await self.http.request(method, url, **kw)
+            for network_attempt in range(3):
+                try:
+                    r = await self.http.request(method, url, **kw)
+                    break
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    path = url.split("?", 1)[0]
+                    log.warning(
+                        "GitHub network error on %s %s (%s), attempt %d/3",
+                        method, path, type(exc).__name__, network_attempt + 1,
+                    )
+                    if network_attempt == 2:
+                        raise GitHubError(
+                            f"network error on {method} {path}: {type(exc).__name__}"
+                        ) from exc
+                    await asyncio.sleep(2 ** (network_attempt + 1))
             error_text = r.text.casefold()
             limited = r.status_code == 429 or (
                 r.status_code == 403

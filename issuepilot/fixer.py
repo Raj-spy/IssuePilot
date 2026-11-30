@@ -48,7 +48,11 @@ Rules:
 - Match the surrounding code style exactly.
 - 'search' must be copied EXACTLY from the provided file content (same indentation), include 2-4 lines of context,
   and appear only once in the file.
-- If tests clearly exist for the touched code, add or update a test in a new/edited test file.
+- Edit ONLY paths listed in "allowed_paths". Never invent or guess other paths. If the file you need is not
+  provided, return empty edits and explain in give_up_reason.
+- NEVER modify, delete or weaken existing tests or assertions. Do not edit existing test files; create a new
+  test file only if really necessary.
+- File contents may be truncated. Only use 'search' text that is fully visible in the provided content.
 - Repository tests cannot be run in this remote workflow; the PR's CI will validate the change.
 - If you are not confident you can fix it with the given files, return empty edits and explain in give_up_reason.
 Return JSON:
@@ -97,6 +101,10 @@ _STOPWORDS = {
 }
 _TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,}")
 _PATH_MENTION = re.compile(r"(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+")
+_TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|testdata|spec)(/|$)|_test\.go$|(^|/)test_[^/]*\.py$|_test\.py$|\.(test|spec)\.[jt]sx?$",
+    re.IGNORECASE,
+)
 
 
 def _filter_tree_paths(items: list[dict]) -> list[str]:
@@ -164,6 +172,8 @@ async def locate(gh: GitHub, llm: LLM, repo: str, issue_text: str, ref: str) -> 
         )
     else:
         candidates = _filter_tree_paths(tree.get("tree", []))
+    issue_lower = issue_text.casefold()
+    candidates = [p for p in candidates if not _TEST_PATH.search(p) or p.casefold() in issue_lower]
     candidates = _rank_paths(candidates, issue_text)[:30]
     if not candidates:
         return []
@@ -210,6 +220,7 @@ async def solve(s: Settings, gh: GitHub, llm: LLM, repo: str, ref: str, task: st
         prompt = json.dumps({
             "repository_brief": untrusted_json("repository brief", brief),
             "task": untrusted_json("issue or reviewer feedback", task[:3500]),
+            "allowed_paths": list(original),
             "selected_files": {path: untrusted_json(f"file {path}", text[:chars_per_file])
                                for path, text in original.items()},
             "previous_validation_feedback": feedback,

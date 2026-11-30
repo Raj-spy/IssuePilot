@@ -39,7 +39,11 @@ REL_SYS = ("You triage GitHub issues for a developer. Given the developer profil
            "the issue fits the developer AND how likely a small, self-contained code change can fix it.\n"
            'Return JSON: {"fit": 0-10, "feasible": true|false, "reason": "<one sentence>"}. '
            "feasible=false for: design discussions, questions, feature requests needing maintainer decisions, "
-           "needs hardware/credentials, large refactors, or unclear reproduction.")
+           "needs hardware/credentials, large refactors, or unclear reproduction, crashes or segfaults, "
+           "OS- or CPU-architecture-specific bugs, kernel/driver issues, concurrency or performance problems, "
+           "anything needing more than 2 files, or deep knowledge of the codebase. "
+           "Be strict: give fit>=8 only when the fix is obviously small and local "
+           "(typo, docs, small validation, simple missing option, small UI bug).")
 
 
 async def discover(
@@ -121,7 +125,13 @@ async def discover(
                 continue
             if store is not None and store.get(repo, number):
                 continue
-            reason = await check_issue_eligibility(gh, s, safety, repo, it)
+            try:
+                reason = await check_issue_eligibility(gh, s, safety, repo, it)
+            except GitHubRateLimitError:
+                raise
+            except GitHubError as e:
+                log.warning("eligibility check failed for %s#%s: %s", repo, number, e)
+                continue
             if reason:
                 log.info("skipping %s#%d: %s", repo, number, reason)
                 continue
@@ -145,5 +155,5 @@ async def discover(
             raise
         except LLMOutputError as e:
             log.warning("scoring failed for %s#%s: %s", c.repo, c.number, e)
-    ranked = sorted([c for c in cands if c.score >= 6], key=lambda c: c.score, reverse=True)
+    ranked = sorted([c for c in cands if c.score >= 7], key=lambda c: c.score, reverse=True)
     return ranked[:limit]

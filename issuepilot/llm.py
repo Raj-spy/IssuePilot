@@ -9,7 +9,7 @@ import re
 import time
 from collections import deque
 from email.utils import parsedate_to_datetime
-from typing import Literal, NotRequired, TypedDict, TypeVar
+from typing import Any, Literal, NotRequired, TypedDict, TypeVar
 
 from groq import APIStatusError, AsyncGroq, RateLimitError
 from pydantic import BaseModel, ValidationError
@@ -65,9 +65,9 @@ class TokenPerMinuteLimiter:
 class LLM:
     """Thin Groq wrapper with shared rate limiting and strict JSON output handling."""
 
-    JSON_ATTEMPTS = 3
+    JSON_ATTEMPTS = 4
     RATE_LIMIT_ATTEMPTS = 3
-    REQUEST_TIMEOUT_SECONDS = 30.0
+    REQUEST_TIMEOUT_SECONDS = 60.0
 
     def __init__(self, s: Settings, concurrency: int = 4):
         self.client = AsyncGroq(api_key=s.groq_api_key, timeout=self.REQUEST_TIMEOUT_SECONDS)
@@ -97,6 +97,11 @@ class LLM:
             reasoning_options["reasoning_effort"] = self.reasoning_effort
         last_rate_limit: APIStatusError | None = None
 
+        # Only send response_format when JSON mode is on (don't send None).
+        extra: dict[str, Any] = {}
+        if json_mode:
+            extra["response_format"] = {"type": "json_object"}
+
         for attempt in range(self.RATE_LIMIT_ATTEMPTS):
             await self.token_limiter.acquire(reservation)
             try:
@@ -109,8 +114,8 @@ class LLM:
                             {"role": "system", "content": system},
                             {"role": "user", "content": user},
                         ],
-                        response_format={"type": "json_object"} if json_mode else None,
                         timeout=self.REQUEST_TIMEOUT_SECONDS,
+                        **extra,
                         **reasoning_options,
                     )
                 return response.choices[0].message.content or ""
@@ -143,7 +148,8 @@ class LLM:
         output_budget = max(self.json_max_tokens, max_tokens or self.json_max_tokens)
         schema_instruction = json.dumps(schema.model_json_schema(), separators=(",", ":"))
         prompt_system = (
-            f"{system}\nRespond with exactly one JSON object matching this JSON schema: "
+            f"{system}\nDo not call any tools or functions. "
+            f"Respond with exactly one JSON object matching this JSON schema: "
             f"{schema_instruction}"
         )
         last_error = "empty model response"
@@ -155,19 +161,27 @@ class LLM:
                     f"\nThe previous response was invalid: {last_error}. "
                     "Do not call tools. Return a complete valid JSON object matching the schema exactly."
                 )
+            # Last two attempts: JSON mode off, we parse the JSON out of plain text.
+            use_json_mode = attempt < self.JSON_ATTEMPTS - 2
             try:
                 raw = await self.chat(
                     prompt_system + corrective_instruction,
                     user,
-                    json_mode=True,
+                    json_mode=use_json_mode,
                     model=model,
                     max_tokens=output_budget,
-                    temperature=temperature,
+                    temperature=temperature if attempt == 0 else min(0.5, temperature + 0.15 * attempt),
                 )
             except APIStatusError as exc:
-                if not _is_tool_use_failure(exc):
+                if not _is_retryable_400(exc):
                     raise
-                last_error = "model attempted a tool call instead of returning JSON"
+                last_error = (
+                    "model attempted a tool call instead of returning JSON"
+                    if "tool_use_failed" in str(exc).casefold()
+                    else "model returned empty or invalid JSON"
+                )
+                log.warning("LLM 400 (%s); retry %d/%d", last_error, attempt + 1, self.JSON_ATTEMPTS)
+                await asyncio.sleep(1.0)
                 continue
             try:
                 if not raw.strip():
@@ -182,15 +196,20 @@ class LLM:
         )
 
 
-def _is_tool_use_failure(error: APIStatusError) -> bool:
+def _is_retryable_400(error: APIStatusError) -> bool:
+    """400s we can safely retry: the model called a tool, or Groq's JSON validation failed."""
     if error.status_code != 400:
         return False
     body = error.body
     if isinstance(body, dict):
         detail = body.get("error")
-        if isinstance(detail, dict) and detail.get("code") == "tool_use_failed":
+        if isinstance(detail, dict) and detail.get("code") in {
+            "tool_use_failed",
+            "json_validate_failed",
+        }:
             return True
-    return "tool_use_failed" in str(error).casefold()
+    text = str(error).casefold()
+    return "tool_use_failed" in text or "json_validate_failed" in text
 
 
 def _retry_delay(error: APIStatusError | None, attempt: int) -> float:
