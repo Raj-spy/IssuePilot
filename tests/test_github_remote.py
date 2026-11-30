@@ -135,6 +135,37 @@ def test_github_retry_after_supports_http_date_and_rate_limit_reset():
     assert _github_retry_after(reset_response.headers) == pytest.approx(0.0, abs=1.0)
 
 
+def test_github_rate_limit_without_retry_headers_uses_conservative_cooldown(monkeypatch):
+    class ScriptedHTTP:
+        def __init__(self):
+            self.responses = [
+                httpx.Response(
+                    403, text="You have exceeded a secondary rate limit",
+                    request=httpx.Request("GET", "https://api.github.com/test"),
+                ),
+                httpx.Response(
+                    200, json={"ok": True},
+                    request=httpx.Request("GET", "https://api.github.com/test"),
+                ),
+            ]
+
+        async def request(self, method, url, **kwargs):
+            return self.responses.pop(0)
+
+    github = GitHub.__new__(GitHub)
+    github.http = ScriptedHTTP()
+    github._rate_limit_until = 0.0
+    github._rate_limit_lock = asyncio.Lock()
+    github._wait_for_rate_limit = AsyncMock()
+    github._set_rate_limit = AsyncMock()
+    monkeypatch.setattr("issuepilot.github.random.uniform", lambda _a, _b: 0.25)
+
+    result = asyncio.run(github._req("GET", "/test"))
+
+    assert result == {"ok": True}
+    github._set_rate_limit.assert_awaited_once_with(60.25)
+
+
 def test_ensure_fork_does_not_treat_rate_limit_as_missing_fork():
     github = GitHub.__new__(GitHub)
     github.me = AsyncMock(return_value={"login": "agent"})

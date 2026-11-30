@@ -45,7 +45,7 @@ def _github_retry_after(headers: httpx.Headers) -> float:
             return max(0.0, float(reset) - time.time())
         except ValueError:
             log.warning("Ignoring malformed GitHub rate-limit reset header")
-    return 5.0
+    return 60.0
 
 
 class GitHub:

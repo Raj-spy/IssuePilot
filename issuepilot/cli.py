@@ -83,9 +83,10 @@ def main() -> None:
                 for t in o.store.all():
                     print(f"{t['status']:<14} {t['repo']}#{t['issue']}  PR={t['pr_url'] or '-'}  rounds={t['rounds']}  {t['note'] or ''}")
         except GitHubRateLimitError as e:
-            wait = max(0, round(e.retry_after or 0))
+            wait = max(60, round(e.retry_after or 0))
             raise SystemExit(
-                f"GitHub rate limit persisted; stopped discovery without further requests. Retry in about {wait}s."
+                "GitHub rate limit persisted; stopped discovery without further requests. "
+                f"Wait at least {wait}s before rerunning; search throttles may persist beyond Retry-After."
             ) from e
         finally:
             await o.close()
