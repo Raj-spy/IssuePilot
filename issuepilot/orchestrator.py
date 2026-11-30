@@ -10,7 +10,7 @@ from pathlib import Path
 from .config import Settings
 from .discovery import Candidate, discover
 from .fixer import analyze, solve
-from .github import GitHub
+from .github import GitHub, GitHubRateLimitError
 from .llm import LLM, LLMOutputError, LLMRateLimitError
 from .pr_quality import build_pr_description, validate_pr_description
 from .reviewer import review_pass
@@ -18,7 +18,7 @@ from .safety import (
     SafetyPolicy,
     SafetyViolation,
     check_issue_eligibility,
-    check_repository_policy,
+    check_repository_policy_cached,
 )
 from .store import Store
 
@@ -45,7 +45,9 @@ class Orchestrator:
             access = self.safety.authorize_repository(repo, live=False)
             if self.store.repo_flagged(repo) or self.store.repo_in_cooldown(repo):
                 raise SafetyViolation(f"{repo} is in repository cooldown")
-            policy = await check_repository_policy(self.gh, repo)
+            policy = await check_repository_policy_cached(
+                self.gh, repo, self.store, require_code_of_conduct=s.require_code_of_conduct
+            )
             if not policy.allowed:
                 raise SafetyViolation(policy.reason)
             issue = await self.gh.get_issue(repo, n)
@@ -107,6 +109,10 @@ class Orchestrator:
             retry_at = time.time() + RATE_LIMIT_RETRY_DELAY_SECONDS
             log.warning("%s rate limited; retry available after %.0f", tag, retry_at)
             self.store.update(repo, n, status="rate_limited", next_retry_at=retry_at, note=str(e)[:300])
+        except GitHubRateLimitError as e:
+            retry_at = time.time() + max(e.retry_after or RATE_LIMIT_RETRY_DELAY_SECONDS, 30)
+            log.warning("%s GitHub rate limited; retry available after %.0f", tag, retry_at)
+            self.store.update(repo, n, status="rate_limited", next_retry_at=retry_at, note=str(e)[:300])
         except LLMOutputError as e:
             log.info("%s abstained because model output was invalid: %s", tag, e)
             self.store.update(repo, n, status="abstained", note=str(e)[:300])
@@ -134,7 +140,9 @@ class Orchestrator:
     async def _publish_new_pr(self, repo: str, issue: int, base: str, base_sha: str, branch: str,
                               title: str, body: str, changes: dict[str, str], summary: str) -> None:
         self.safety.assert_write_allowed(repo)
-        policy = await check_repository_policy(self.gh, repo)
+        policy = await check_repository_policy_cached(
+            self.gh, repo, self.store, require_code_of_conduct=self.s.require_code_of_conduct
+        )
         if not policy.allowed:
             raise SafetyViolation(policy.reason)
         validate_pr_description(title, body, list(changes), issue)
@@ -161,7 +169,9 @@ class Orchestrator:
         if self.s.dry_run:
             raise SafetyViolation("set DRY_RUN=false before approving a live GitHub write")
         self.safety.assert_write_allowed(repo)
-        policy = await check_repository_policy(self.gh, repo)
+        policy = await check_repository_policy_cached(
+            self.gh, repo, self.store, require_code_of_conduct=self.s.require_code_of_conduct
+        )
         if not policy.allowed:
             raise SafetyViolation(policy.reason)
         if payload["action"] == "create_pr":
@@ -201,7 +211,9 @@ class Orchestrator:
 
     async def fix_one(self, repo: str, number: int) -> None:
         self.safety.authorize_repository(repo, live=False)
-        policy = await check_repository_policy(self.gh, repo)
+        policy = await check_repository_policy_cached(
+            self.gh, repo, self.store, require_code_of_conduct=self.s.require_code_of_conduct
+        )
         if not policy.allowed:
             raise SafetyViolation(policy.reason)
         it = await self.gh.get_issue(repo, number)
@@ -220,7 +232,9 @@ class Orchestrator:
 
     async def cycle(self) -> None:
         await review_pass(self)
-        cands = await discover(self.s, self.gh, self.llm, limit=self.s.workers * 2)
+        cands = await discover(
+            self.s, self.gh, self.llm, limit=self.s.workers * 2, store=self.store
+        )
         fresh = [c for c in cands if not self.store.get(c.repo, c.number)]
         log.info("%d fresh candidates", len(fresh))
         for c in fresh:

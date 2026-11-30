@@ -6,6 +6,7 @@ from issuepilot import cli, orchestrator
 from issuepilot.config import Settings
 from issuepilot.discovery import Candidate
 from issuepilot.fixer import FixResult
+from issuepilot.github import GitHubRateLimitError
 from issuepilot.llm import LLMOutputError, LLMRateLimitError
 from issuepilot.safety import AllowlistConfig, RepositoryPolicy, SafetyPolicy
 from issuepilot.store import Store, TaskStatus
@@ -62,7 +63,7 @@ def make_agent(tmp_path, monkeypatch, solve_fn):
     async def brief(*args, **kwargs):
         return "fixture repo"
 
-    monkeypatch.setattr(orchestrator, "check_repository_policy", permitted_policy)
+    monkeypatch.setattr(orchestrator, "check_repository_policy_cached", permitted_policy)
     monkeypatch.setattr(orchestrator, "check_issue_eligibility", eligible)
     monkeypatch.setattr(orchestrator, "analyze", brief)
     monkeypatch.setattr(orchestrator, "solve", solve_fn)
@@ -157,3 +158,27 @@ def test_retry_cli_dispatches_requested_retry_mode(monkeypatch, argv, expected):
     cli.main()
 
     assert calls == [expected]
+
+
+def test_cli_reports_persistent_github_rate_limit_without_traceback(monkeypatch):
+    settings = Settings(_env_file=None, dry_run=True, github_token="test", groq_api_key="test")
+    closed = []
+
+    class RateLimitedOrchestrator:
+        def __init__(self, _settings):
+            pass
+
+        async def cycle(self):
+            raise GitHubRateLimitError("GitHub API remains limited", retry_after=45)
+
+        async def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(cli.Settings, "load", lambda: settings)
+    monkeypatch.setattr(cli, "Orchestrator", RateLimitedOrchestrator)
+    monkeypatch.setattr("sys.argv", ["issuepilot", "cycle"])
+
+    with pytest.raises(SystemExit, match="stopped discovery without further requests"):
+        cli.main()
+
+    assert closed == [True]

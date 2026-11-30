@@ -6,6 +6,7 @@ import logging
 
 from .config import Settings
 from .discovery import discover
+from .github import GitHubRateLimitError
 from .orchestrator import Orchestrator
 from .reviewer import review_pass
 
@@ -50,7 +51,10 @@ def main() -> None:
         raise SystemExit(
             "Live cycle/run requires explicit confirmation: pass --yes-live after reviewing the risks."
         )
-    print(f"[mode] {'DRY RUN (no push/PR)' if s.dry_run else 'LIVE (will push and open PRs)'} | model={s.model} | workers={s.workers}")
+    mode = "DRY RUN (no GitHub writes)" if s.dry_run else (
+        "LIVE (allowlist + approval gates apply; PRs are not automatic)"
+    )
+    print(f"[mode] {mode} | model={s.model} | workers={s.workers}")
     if not s.dry_run and a.cmd in {"cycle", "run"}:
         print("[safety] Live discovery acknowledged with --yes-live; repository allowlist and approval gates still apply.")
 
@@ -58,7 +62,7 @@ def main() -> None:
         o = Orchestrator(s)
         try:
             if a.cmd == "discover":
-                for c in await discover(s, o.gh, o.llm):
+                for c in await discover(s, o.gh, o.llm, store=o.store):
                     print(f"{c.score:>4.0f}/10  {c.repo}#{c.number}  {c.title}\n          {c.url}\n          {c.reason}")
             elif a.cmd == "fix":
                 await o.fix_one(a.repo, a.issue)
@@ -78,6 +82,11 @@ def main() -> None:
             elif a.cmd == "status":
                 for t in o.store.all():
                     print(f"{t['status']:<14} {t['repo']}#{t['issue']}  PR={t['pr_url'] or '-'}  rounds={t['rounds']}  {t['note'] or ''}")
+        except GitHubRateLimitError as e:
+            wait = max(0, round(e.retry_after or 0))
+            raise SystemExit(
+                f"GitHub rate limit persisted; stopped discovery without further requests. Retry in about {wait}s."
+            ) from e
         finally:
             await o.close()
 

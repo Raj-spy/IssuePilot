@@ -3,20 +3,49 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import random
 import re
 import time
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
 
 log = logging.getLogger("gh")
+MAX_GITHUB_ATTEMPTS = 2
+MAX_AUTOMATIC_RATE_LIMIT_WAIT = 120.0
 
 
 class GitHubError(Exception):
     def __init__(self, message: str, status_code: int | None = None):
         super().__init__(message)
         self.status_code = status_code
+
+
+class GitHubRateLimitError(GitHubError):
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message, 429)
+        self.retry_after = retry_after
+
+
+def _github_retry_after(headers: httpx.Headers) -> float:
+    retry_after = headers.get("retry-after")
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            try:
+                return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                log.warning("Ignoring malformed GitHub Retry-After header")
+    reset = headers.get("x-ratelimit-reset")
+    if reset and headers.get("x-ratelimit-remaining") == "0":
+        try:
+            return max(0.0, float(reset) - time.time())
+        except ValueError:
+            log.warning("Ignoring malformed GitHub rate-limit reset header")
+    return 5.0
 
 
 class GitHub:
@@ -27,6 +56,8 @@ class GitHub:
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "issuepilot"})
         self._me: dict | None = None
         self._search_lock = asyncio.Lock()
+        self._rate_limit_until = 0.0
+        self._rate_limit_lock = asyncio.Lock()
         self._write_guard: Callable[[str], None] | None = None
 
     def set_write_guard(self, guard: Callable[[str], None]) -> None:
@@ -41,22 +72,62 @@ class GitHub:
         await self.http.aclose()
 
     async def _req(self, method: str, url: str, **kw):
-        for attempt in range(5):
+        last_retry_after: float | None = None
+        for attempt in range(MAX_GITHUB_ATTEMPTS):
+            await self._wait_for_rate_limit()
             r = await self.http.request(method, url, **kw)
-            limited = r.status_code in (403, 429) and ("rate limit" in r.text.lower() or r.headers.get("retry-after"))
+            error_text = r.text.casefold()
+            limited = r.status_code == 429 or (
+                r.status_code == 403
+                and (
+                    "rate limit" in error_text
+                    or "secondary rate" in error_text
+                    or "abuse detection" in error_text
+                    or bool(r.headers.get("retry-after"))
+                    or r.headers.get("x-ratelimit-remaining") == "0"
+                )
+            )
             if limited:
-                reset = int(r.headers.get("x-ratelimit-reset", time.time() + 10))
-                wait = int(r.headers.get("retry-after", 0)) or max(5, reset - int(time.time()))
-                log.warning("GitHub rate limited, sleeping %ss", min(wait, 90))
-                await asyncio.sleep(min(wait, 90))
+                last_retry_after = _github_retry_after(r.headers)
+                delay = last_retry_after + random.uniform(0.1, 0.8)
+                await self._set_rate_limit(delay)
+                if attempt + 1 >= MAX_GITHUB_ATTEMPTS or delay > MAX_AUTOMATIC_RATE_LIMIT_WAIT:
+                    break
+                log.warning(
+                    "GitHub API rate limited on %s %s; pausing requests for %.0fs",
+                    method, url.split("?", 1)[0], delay,
+                )
+                await self._wait_for_rate_limit()
                 continue
             if r.status_code >= 500:
-                await asyncio.sleep(2 ** attempt)
+                if attempt + 1 >= MAX_GITHUB_ATTEMPTS:
+                    raise GitHubError(
+                        f"{method} {url} -> {r.status_code}: {r.text[:300]}",
+                        r.status_code,
+                    )
+                await asyncio.sleep(2**attempt + random.uniform(0.1, 0.8))
                 continue
             if r.status_code >= 400:
                 raise GitHubError(f"{method} {url} -> {r.status_code}: {r.text[:300]}", r.status_code)
             return r.json() if r.content else None
+        if last_retry_after is not None:
+            raise GitHubRateLimitError(
+                f"{method} {url} remained rate limited after {MAX_GITHUB_ATTEMPTS} attempts",
+                retry_after=last_retry_after,
+            )
         raise GitHubError(f"{method} {url} failed after retries")
+
+    async def _set_rate_limit(self, delay: float) -> None:
+        async with self._rate_limit_lock:
+            self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + delay)
+
+    async def _wait_for_rate_limit(self) -> None:
+        while True:
+            async with self._rate_limit_lock:
+                delay = self._rate_limit_until - time.monotonic()
+            if delay <= 0:
+                return
+            await asyncio.sleep(delay + random.uniform(0.05, 0.5))
 
     async def _search(self, kind: str, q: str, per_page: int = 20) -> list[dict]:
         async with self._search_lock:  # search API: 30 req/min
@@ -189,16 +260,18 @@ class GitHub:
             fork = await self._req("GET", f"/repos/{me}/{name}")
             if fork.get("fork"):
                 return fork
-        except GitHubError:
-            pass
+        except GitHubError as exc:
+            if exc.status_code != 404:
+                raise
         self._assert_write_allowed(full)
         await self._req("POST", f"/repos/{full}/forks")
         for _ in range(30):
             await asyncio.sleep(3)
             try:
                 return await self._req("GET", f"/repos/{me}/{name}")
-            except GitHubError:
-                continue
+            except GitHubError as exc:
+                if exc.status_code != 404:
+                    raise
         raise GitHubError("fork did not become ready")
 
     async def create_pr(self, base_repo: str, head: str, base: str, title: str, body: str) -> dict:

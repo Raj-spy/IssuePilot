@@ -42,8 +42,11 @@ class Settings(BaseSettings):
     llm_tokens_per_minute: int = Field(
         default=20000, ge=1000, validation_alias="LLM_TOKENS_PER_MINUTE"
     )
+    max_repos_per_cycle: int = Field(default=8, ge=1, le=50, validation_alias="MAX_REPOS_PER_CYCLE")
+    max_scored_per_cycle: int = Field(default=5, ge=1, le=50, validation_alias="MAX_SCORED_PER_CYCLE")
     dry_run: bool = Field(default=True, validation_alias="DRY_RUN")
     approval_required: bool = Field(default=True, validation_alias="APPROVAL_REQUIRED")
+    require_code_of_conduct: bool = Field(default=False, validation_alias="REQUIRE_CODE_OF_CONDUCT")
     max_prs_per_day: int = Field(default=3, ge=1, validation_alias="MAX_PRS_PER_DAY")
     workers: int = Field(default=3, ge=1, le=10, validation_alias="WORKERS")
     max_fix_attempts: int = Field(default=3, ge=1, le=5, validation_alias="MAX_FIX_ATTEMPTS")

@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS seen(key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS repo_flags(
   repo TEXT PRIMARY KEY, reason TEXT NOT NULL, until REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS repo_policy_cache(
+  repo TEXT PRIMARY KEY, allowed INTEGER NOT NULL, reason TEXT NOT NULL, checked_at REAL NOT NULL
+);
 """
 MIGRATION_COLUMNS = {
     "approval_payload": "TEXT",
@@ -137,6 +140,39 @@ class Store:
     def all(self):
         with self.lock:
             return self.db.execute("SELECT * FROM tasks ORDER BY updated DESC").fetchall()
+
+    def cached_repository_policy(
+        self,
+        repo: str,
+        *,
+        ttl_seconds: float = 86400,
+        now: float | None = None,
+    ) -> tuple[bool, str] | None:
+        current_time = time.time() if now is None else now
+        with self.lock:
+            row = self.db.execute(
+                "SELECT allowed,reason,checked_at FROM repo_policy_cache WHERE repo=?",
+                (repo.casefold(),),
+            ).fetchone()
+        if row is None or current_time - row["checked_at"] >= ttl_seconds:
+            return None
+        return bool(row["allowed"]), str(row["reason"])
+
+    def cache_repository_policy(
+        self,
+        repo: str,
+        allowed: bool,
+        reason: str,
+        *,
+        checked_at: float | None = None,
+    ) -> None:
+        timestamp = time.time() if checked_at is None else checked_at
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO repo_policy_cache(repo,allowed,reason,checked_at) VALUES(?,?,?,?)",
+                (repo.casefold(), int(allowed), reason, timestamp),
+            )
+            self.db.commit()
 
     def reset_for_retry(self, repo: str, issue: int, *, now: float | None = None) -> bool:
         retry_time = time.time() if now is None else now

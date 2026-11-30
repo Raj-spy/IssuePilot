@@ -7,7 +7,8 @@ import re
 import time
 
 from .fixer import solve
-from .safety import SafetyViolation, check_repository_policy, untrusted_json
+from .github import GitHubRateLimitError
+from .safety import SafetyViolation, check_repository_policy_cached, untrusted_json
 from .schemas import ReviewDecision
 
 log = logging.getLogger("reviewer")
@@ -45,7 +46,9 @@ async def review_pass(orch) -> None:
             if store.repo_flagged(repo) or store.repo_in_cooldown(repo):
                 log.info("[%s PR#%d] skipped: repository is in cooldown", repo, n)
                 continue
-            policy = await check_repository_policy(gh, repo)
+            policy = await check_repository_policy_cached(
+                gh, repo, store, require_code_of_conduct=s.require_code_of_conduct
+            )
             if not policy.allowed:
                 log.info("[%s PR#%d] skipped: %s", repo, n, policy.reason)
                 continue
@@ -121,6 +124,8 @@ async def review_pass(orch) -> None:
                 await gh.comment(repo, n, reply)
             for k, _ in new:
                 store.mark_seen(f"{repo}#{n}:{k}")
+        except GitHubRateLimitError:
+            raise
         except SafetyViolation as e:
             log.warning("[%s PR#%d] blocked by safety policy: %s", repo, n, e)
         except Exception:

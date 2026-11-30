@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -19,6 +19,16 @@ from .repo import bans_ai
 
 class SafetyViolation(Exception):
     """Raised when policy does not permit an agent action."""
+
+
+class RepositoryPolicyCache(Protocol):
+    def cached_repository_policy(
+        self, repo: str, *, ttl_seconds: float = 86400, now: float | None = None
+    ) -> tuple[bool, str] | None: ...
+
+    def cache_repository_policy(
+        self, repo: str, allowed: bool, reason: str, *, checked_at: float | None = None
+    ) -> None: ...
 
 
 _INJECTION = re.compile(
@@ -187,23 +197,46 @@ class SafetyPolicy:
         return bool(self.settings.kill_switch_file and self.settings.kill_switch_file.exists())
 
 
-async def check_repository_policy(gh, repo: str) -> RepositoryPolicy:
+async def check_repository_policy(
+    gh,
+    repo: str,
+    *,
+    require_code_of_conduct: bool = False,
+) -> RepositoryPolicy:
     contribution_paths = ("CONTRIBUTING.md", ".github/CONTRIBUTING.md")
     conduct_paths = ("CODE_OF_CONDUCT.md", ".github/CODE_OF_CONDUCT.md")
     ai_paths = ("AI_POLICY.md", ".github/AI_POLICY.md", ".github/ai-policy.md")
     contribution = await _first_document(gh, repo, contribution_paths)
     if contribution is None:
         return RepositoryPolicy(False, "required contribution policy is missing")
-    conduct = await _first_document(gh, repo, conduct_paths)
-    if conduct is None:
+    conduct = await _first_document(gh, repo, conduct_paths) if require_code_of_conduct else None
+    if require_code_of_conduct and conduct is None:
         return RepositoryPolicy(False, "required code of conduct is missing")
     ai_docs = [await gh.file_text(repo, path) for path in ai_paths]
-    documents = [contribution, conduct, *(doc for doc in ai_docs if doc is not None)]
+    documents = [contribution, *(doc for doc in (conduct, *ai_docs) if doc is not None)]
     if any(not doc.strip() or "\ufffd" in doc or "\x00" in doc for doc in documents):
         return RepositoryPolicy(False, "repository policy document is empty or unparseable")
     if bans_ai(*documents):
         return RepositoryPolicy(False, "repository policy appears to prohibit AI-generated contributions")
     return RepositoryPolicy(True, "required policy documents are present and readable")
+
+
+async def check_repository_policy_cached(
+    gh,
+    repo: str,
+    cache: RepositoryPolicyCache,
+    *,
+    require_code_of_conduct: bool = False,
+) -> RepositoryPolicy:
+    cache_key = f"{repo.casefold()}|require-code-of-conduct={int(require_code_of_conduct)}"
+    cached = cache.cached_repository_policy(cache_key)
+    if cached is not None:
+        return RepositoryPolicy(*cached)
+    policy = await check_repository_policy(
+        gh, repo, require_code_of_conduct=require_code_of_conduct
+    )
+    cache.cache_repository_policy(cache_key, policy.allowed, policy.reason)
+    return policy
 
 
 async def _first_document(gh, repo: str, paths: tuple[str, ...]) -> str | None:

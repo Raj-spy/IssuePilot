@@ -41,6 +41,8 @@ that a task is unclaimed or welcome.
 
 - SQLite state is local to one installation; it is not a distributed queue or durable audit service.
 - Approval payloads, including proposed changes, are persisted in the local database. Protect the database and backups.
-- Rate-limit retries are bounded, but pagination, ETag caching, and circuit breaking are incomplete.
+- Repository policy results are cached locally for 24 hours. GitHub rate-limit retries are bounded and honor retry
+  headers; persistent throttling stops the current discovery/review cycle. Pagination, ETag caching, and a general
+  circuit breaker are still incomplete.
 - There is no sandboxed validation, CI failure recovery, append-only write audit, or reliable retry/resume workflow.
 - Do not enable unattended publication or treat model review as a substitute for human code review.

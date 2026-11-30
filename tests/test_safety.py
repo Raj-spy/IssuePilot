@@ -55,6 +55,17 @@ def test_policy_documents_fail_closed_and_reject_ai_ban():
 
     missing = asyncio.run(check_repository_policy(FakeGitHub({}), "owner/repo"))
     assert not missing.allowed and "missing" in missing.reason
+    no_coc = asyncio.run(check_repository_policy(
+        FakeGitHub({"CONTRIBUTING.md": "Contributions must include tests."}),
+        "owner/repo",
+    ))
+    assert no_coc.allowed
+    coc_required = asyncio.run(check_repository_policy(
+        FakeGitHub({"CONTRIBUTING.md": "Contributions must include tests."}),
+        "owner/repo",
+        require_code_of_conduct=True,
+    ))
+    assert not coc_required.allowed and "code of conduct" in coc_required.reason
 
     docs = {
         "CONTRIBUTING.md": "Contributions must include tests.",
@@ -73,8 +84,45 @@ def test_policy_documents_fail_closed_on_unparseable_text():
                 "CODE_OF_CONDUCT.md": "Be kind.",
             }.get(path)
 
-    result = asyncio.run(check_repository_policy(FakeGitHub(), "owner/repo"))
+    result = asyncio.run(check_repository_policy(
+        FakeGitHub(), "owner/repo", require_code_of_conduct=True
+    ))
     assert not result.allowed and "unparseable" in result.reason
+
+
+def test_repository_policy_cache_prevents_repeated_github_reads(tmp_path):
+    from issuepilot.safety import check_repository_policy_cached
+    from issuepilot.store import Store
+
+    class FakeGitHub:
+        def __init__(self):
+            self.reads = []
+
+        async def file_text(self, repo, path, ref=None):
+            self.reads.append((repo, path))
+            if path == "CONTRIBUTING.md":
+                return "Contributions must include tests."
+            return None
+
+    github = FakeGitHub()
+    store = Store(tmp_path / "policy.db")
+    first = asyncio.run(check_repository_policy_cached(github, "Owner/Repo", store))
+    initial_reads = len(github.reads)
+    second = asyncio.run(check_repository_policy_cached(github, "owner/repo", store))
+
+    assert first.allowed and second == first
+    assert initial_reads == 4  # contribution guide plus three AI-policy candidates; no CoC reads
+    assert len(github.reads) == initial_reads
+
+
+def test_repository_policy_cache_expires_after_ttl(tmp_path):
+    from issuepilot.store import Store
+
+    store = Store(tmp_path / "policy.db")
+    store.cache_repository_policy("owner/repo", True, "allowed", checked_at=100)
+
+    assert store.cached_repository_policy("owner/repo", now=100 + 86400 - 1) == (True, "allowed")
+    assert store.cached_repository_policy("owner/repo", now=100 + 86400) is None
 
 
 def test_issue_eligibility_rejects_young_and_opt_out_issue():
