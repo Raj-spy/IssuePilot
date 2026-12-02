@@ -8,7 +8,12 @@ from issuepilot.discovery import Candidate
 from issuepilot.fixer import FixResult
 from issuepilot.github import GitHubRateLimitError
 from issuepilot.llm import LLMOutputError, LLMRateLimitError
-from issuepilot.safety import AllowlistConfig, RepositoryPolicy, SafetyPolicy
+from issuepilot.safety import (
+    AllowlistConfig,
+    RepositoryAccess,
+    RepositoryPolicy,
+    SafetyPolicy,
+)
 from issuepilot.store import Store, TaskStatus
 
 
@@ -31,28 +36,41 @@ class FakeGitHub:
 
     async def ensure_fork(self, repo):
         self.write_calls.append(("ensure_fork", repo))
+        return {"full_name": "agent/repo"}
 
     async def commit_files(self, *args, **kwargs):
         self.write_calls.append(("commit_files", args, kwargs))
 
     async def create_pr(self, *args, **kwargs):
         self.write_calls.append(("create_pr", args, kwargs))
+        return {"number": 123, "html_url": "https://github.com/owner/repo/pull/123"}
+
+    async def me(self):
+        return {"login": "agent"}
 
 
-def make_agent(tmp_path, monkeypatch, solve_fn):
+def make_agent(tmp_path, monkeypatch, solve_fn, *, auto_approve=False, allowlisted=False, max_prs_per_day=3):
     settings = Settings(
         _env_file=None,
         dry_run=False,
+        auto_approve=auto_approve,
+        max_prs_per_day=max_prs_per_day,
         workspace=tmp_path / "workspace",
         db_path=tmp_path / "tasks.db",
         allowlist_path=tmp_path / "missing-allowlist.yaml",
     )
     instance = orchestrator.Orchestrator.__new__(orchestrator.Orchestrator)
     instance.s = settings
-    instance.safety = SafetyPolicy(settings, AllowlistConfig())
+    allowlist = AllowlistConfig(
+        repositories={
+            "owner/repo": RepositoryAccess(maintainer_opt_in=True)
+        } if allowlisted else {}
+    )
+    instance.safety = SafetyPolicy(settings, allowlist)
     instance.gh = FakeGitHub()
     instance.llm = object()
     instance.store = Store(settings.db_path)
+    instance._pr_publish_lock = asyncio.Lock()
 
     async def permitted_policy(*args, **kwargs):
         return RepositoryPolicy(True, "fixture policy")
@@ -79,7 +97,14 @@ def candidate():
 
 def test_settings_default_to_dry_run_without_env_file(monkeypatch):
     monkeypatch.delenv("DRY_RUN", raising=False)
-    assert Settings(_env_file=None).dry_run is True
+    settings = Settings(_env_file=None)
+    assert settings.dry_run is True
+    assert settings.auto_approve is False
+
+
+def test_auto_approve_reads_environment_opt_in_without_loading_env_file(monkeypatch):
+    monkeypatch.setenv("AUTO_APPROVE", "true")
+    assert Settings(_env_file=None).auto_approve is True
 
 
 def test_unlisted_repo_in_live_config_falls_back_to_diff_without_writes(tmp_path, monkeypatch):
@@ -87,7 +112,7 @@ def test_unlisted_repo_in_live_config_falls_back_to_diff_without_writes(tmp_path
         return FixResult(True, ["app.py"], "fixture change", "Fix issue",
                          changes={"app.py": "fixed\n"}, diff="--- a/app.py\n+++ b/app.py\n")
 
-    instance = make_agent(tmp_path, monkeypatch, solved)
+    instance = make_agent(tmp_path, monkeypatch, solved, auto_approve=True)
     asyncio.run(instance.agent(candidate()))
 
     task = instance.store.get("owner/repo", 12)
@@ -95,6 +120,59 @@ def test_unlisted_repo_in_live_config_falls_back_to_diff_without_writes(tmp_path
     assert "forced dry run" in task["note"]
     assert instance.gh.write_calls == []
     assert (instance.s.workspace / "patches" / "owner__repo-12.diff").exists()
+
+
+def test_auto_approve_publishes_a_prepared_fix_for_allowlisted_repo(tmp_path, monkeypatch):
+    async def solved(*args, **kwargs):
+        return FixResult(True, ["app.py"], "fixture change", "Resolve issue behavior",
+                         changes={"app.py": "fixed\n"}, diff="--- a/app.py\n+++ b/app.py\n")
+
+    instance = make_agent(
+        tmp_path, monkeypatch, solved, auto_approve=True, allowlisted=True
+    )
+    asyncio.run(instance.agent(candidate()))
+
+    task = instance.store.get("owner/repo", 12)
+    assert task["status"] == TaskStatus.PR_OPEN
+    assert task["pr_url"] == "https://github.com/owner/repo/pull/123"
+    assert [call[0] for call in instance.gh.write_calls] == [
+        "ensure_fork", "commit_files", "create_pr"
+    ]
+    pr_body = instance.gh.write_calls[-1][1][4]
+    assert "did not collect human approval" in pr_body
+    assert "human operator reviewed and approved" not in pr_body
+
+
+def test_auto_approve_disabled_keeps_allowlisted_fix_pending(tmp_path, monkeypatch):
+    async def solved(*args, **kwargs):
+        return FixResult(True, ["app.py"], "fixture change", "Resolve issue behavior",
+                         changes={"app.py": "fixed\n"}, diff="--- a/app.py\n+++ b/app.py\n")
+
+    instance = make_agent(tmp_path, monkeypatch, solved, allowlisted=True)
+    asyncio.run(instance.agent(candidate()))
+
+    task = instance.store.get("owner/repo", 12)
+    assert task["status"] == TaskStatus.AWAITING_APPROVAL
+    assert instance.store.pending_approval("owner/repo", 12) is not None
+    assert instance.gh.write_calls == []
+
+
+def test_auto_approve_stays_pending_when_daily_pr_cap_is_reached(tmp_path, monkeypatch):
+    async def solved(*args, **kwargs):
+        return FixResult(True, ["app.py"], "fixture change", "Resolve issue behavior",
+                         changes={"app.py": "fixed\n"}, diff="--- a/app.py\n+++ b/app.py\n")
+
+    instance = make_agent(
+        tmp_path, monkeypatch, solved, auto_approve=True, allowlisted=True, max_prs_per_day=1
+    )
+    counts = iter([0, 0, 1])
+    monkeypatch.setattr(instance.store, "prs_today", lambda: next(counts))
+    asyncio.run(instance.agent(candidate()))
+
+    task = instance.store.get("owner/repo", 12)
+    assert task["status"] == TaskStatus.AWAITING_APPROVAL
+    assert instance.store.pending_approval("owner/repo", 12) is not None
+    assert instance.gh.write_calls == []
 
 
 @pytest.mark.parametrize(

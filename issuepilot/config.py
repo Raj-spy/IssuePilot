@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     max_scored_per_cycle: int = Field(default=5, ge=1, le=50, validation_alias="MAX_SCORED_PER_CYCLE")
     dry_run: bool = Field(default=True, validation_alias="DRY_RUN")
     approval_required: bool = Field(default=True, validation_alias="APPROVAL_REQUIRED")
+    auto_approve: bool = Field(default=False, validation_alias="AUTO_APPROVE")
     require_code_of_conduct: bool = Field(default=False, validation_alias="REQUIRE_CODE_OF_CONDUCT")
     max_prs_per_day: int = Field(default=3, ge=1, validation_alias="MAX_PRS_PER_DAY")
     workers: int = Field(default=3, ge=1, le=10, validation_alias="WORKERS")

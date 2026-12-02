@@ -12,7 +12,9 @@ class FixtureGitHub:
         self.repos = repos
         self.issues_per_repo = issues_per_repo
         self.repo_search_calls = 0
+        self.repo_search_queries = []
         self.issue_search_calls = []
+        self.issue_search_queries = []
         self.eligibility_calls = []
 
     async def file_text(self, repo, path, ref=None):
@@ -22,11 +24,13 @@ class FixtureGitHub:
 
     async def search_repos(self, query, per_page):
         self.repo_search_calls += 1
+        self.repo_search_queries.append(query)
         return [{"full_name": repo} for repo in self.repos]
 
     async def search_issues(self, query, per_page):
         repo = query.split("repo:", 1)[1].split()[0]
         self.issue_search_calls.append(repo)
+        self.issue_search_queries.append(query)
         created_at = (datetime.now(UTC) - timedelta(days=3)).isoformat()
         return [
             {
@@ -123,3 +127,31 @@ def test_discovery_uses_the_configured_repository_cap(tmp_path):
     asyncio.run(discover(settings, github, FixtureLLM(), store=store))
 
     assert len(github.issue_search_calls) == 3
+
+
+def test_discovery_includes_unlabeled_issues_without_first_issue_filters(tmp_path):
+    settings = Settings(
+        _env_file=None,
+        db_path=tmp_path / "tasks.db",
+        allowlist_path=tmp_path / "allowlist.yaml",
+        profile={
+            "languages": ["Python"],
+            "topics": [],
+            "seed_repos": [],
+            "blocklist": [],
+        },
+        max_repos_per_cycle=1,
+        max_scored_per_cycle=1,
+    )
+    store = Store(settings.db_path)
+    store.cache_repository_policy(
+        "owner/repo|require-code-of-conduct=0", True, "fixture policy"
+    )
+    github = FixtureGitHub(["owner/repo"], [1])
+
+    candidates = asyncio.run(discover(settings, github, FixtureLLM(), store=store))
+
+    assert len(candidates) == 1
+    assert github.repo_search_calls == 1
+    assert "good-first-issues:" not in github.repo_search_queries[0]
+    assert "label:" not in github.issue_search_queries[0]

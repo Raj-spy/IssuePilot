@@ -35,15 +35,17 @@ class Candidate:
     reason: str = ""
 
 
-REL_SYS = ("You triage GitHub issues for a developer. Given the developer profile and an issue, rate how well "
-           "the issue fits the developer AND how likely a small, self-contained code change can fix it.\n"
+REL_SYS = ("You triage open GitHub issues for a developer. Select issues that are worth solving now: "
+           "clear, actionable problems with meaningful impact on users and a small, well-supported fix.\n"
            'Return JSON: {"fit": 0-10, "feasible": true|false, "reason": "<one sentence>"}. '
-           "feasible=false for: design discussions, questions, feature requests needing maintainer decisions, "
-           "needs hardware/credentials, large refactors, or unclear reproduction, crashes or segfaults, "
-           "OS- or CPU-architecture-specific bugs, kernel/driver issues, concurrency or performance problems, "
-           "anything needing more than 2 files, or deep knowledge of the codebase. "
-           "Be strict: give fit>=8 only when the fix is obviously small and local "
-           "(typo, docs, small validation, simple missing option, small UI bug).")
+           "Prioritize reproducible correctness, reliability, or security defects that block or materially "
+           "degrade real use. feasible=false for design discussions, questions, speculative reports, feature "
+           "requests needing maintainer decisions, cosmetic or documentation-only changes, issues without clear "
+           "user impact, needs for hardware or credentials, broad refactors, unclear reproduction, crashes or "
+           "segfaults, OS- or CPU-architecture-specific bugs, kernel/driver issues, concurrency or performance "
+           "problems, changes needing more than 2 files, or work requiring deep repository knowledge. "
+           "Be strict: give fit>=8 only when the problem is specific, valuable, and the fix is evidently small "
+           "and local; do not score highly merely because the topic matches the developer profile.")
 
 
 async def discover(
@@ -66,7 +68,7 @@ async def discover(
     random.shuffle(pairs)
     remaining_repo_slots = max(0, s.max_repos_per_cycle - len(set(repos)))
     for lang, topic in pairs[: min(4, remaining_repo_slots)]:
-        q = f"language:{lang} stars:>={min_stars} archived:false pushed:>{pushed} good-first-issues:>2"
+        q = f"language:{lang} stars:>={min_stars} archived:false pushed:>{pushed}"
         if topic:
             q += f" topic:{topic}"
         try:
@@ -103,8 +105,7 @@ async def discover(
         if not policy.allowed:
             log.info("skipping %s: %s", repo, policy.reason)
             continue
-        label_q = "label:" + ",".join(f'"{l}"' for l in prof.get("labels", ["good first issue"]))
-        q = f'repo:{repo} is:issue is:open no:assignee -linked:pr {label_q} comments:<={prof.get("max_issue_comments", 8)}'
+        q = f'repo:{repo} is:issue is:open no:assignee -linked:pr comments:<={prof.get("max_issue_comments", 8)}'
         try:
             items = await gh.search_issues(q, 5)
         except GitHubRateLimitError:

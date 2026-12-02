@@ -31,6 +31,7 @@ class Orchestrator:
         self.safety = SafetyPolicy.load(s)
         self.gh, self.llm, self.store = GitHub(s.github_token), LLM(s), Store(s.db_path)
         self.gh.set_write_guard(self.safety.assert_write_allowed)
+        self._pr_publish_lock = asyncio.Lock()
 
     async def close(self):
         await self.gh.close()
@@ -101,6 +102,21 @@ class Orchestrator:
                     "summary": res.summary, "issue_url": c.url, "issue_title": c.title,
                     "issue_body": c.body, "paths": res.changed,
                 })
+                if s.auto_approve:
+                    task_id = f"{repo}#{n}"
+                    if self.store.prs_today() >= s.max_prs_per_day:
+                        log.info(
+                            "auto-approval skipped for %s: daily PR cap reached; task remains awaiting approval",
+                            task_id,
+                        )
+                    else:
+                        log.info("auto-approving %s", task_id)
+                        try:
+                            await self.approve(task_id, auto_approved=True)
+                        except SafetyViolation as e:
+                            log.info("auto-approval skipped for %s: %s", task_id, e)
+                        else:
+                            return
                 log.info("%s awaiting human approval; inspect workspace/patches and run issuepilot approve %s#%d",
                          tag, repo, n)
                 return
@@ -139,25 +155,28 @@ class Orchestrator:
 
     async def _publish_new_pr(self, repo: str, issue: int, base: str, base_sha: str, branch: str,
                               title: str, body: str, changes: dict[str, str], summary: str) -> None:
-        self.safety.assert_write_allowed(repo)
-        policy = await check_repository_policy_cached(
-            self.gh, repo, self.store, require_code_of_conduct=self.s.require_code_of_conduct
-        )
-        if not policy.allowed:
-            raise SafetyViolation(policy.reason)
-        validate_pr_description(title, body, list(changes), issue)
-        fork = await self.gh.ensure_fork(repo)
-        await self.gh.commit_files(fork["full_name"], base_sha, branch,
-                                   f"{title}\n\nFixes #{issue}", changes, create_branch=True,
-                                   policy_repo=repo)
-        me = await self.gh.me()
-        pr = await self.gh.create_pr(repo, f'{me["login"]}:{branch}', base, title, body)
-        log.info("[%s#%d] PR opened: %s", repo, issue, pr["html_url"])
-        self.store.update(repo, issue, status="pr_open", branch=branch, fork=fork["full_name"],
-                          pr_number=pr["number"], pr_url=pr["html_url"], approval_payload=None,
-                          note=summary[:300])
+        async with self._pr_publish_lock:
+            self.safety.assert_write_allowed(repo)
+            policy = await check_repository_policy_cached(
+                self.gh, repo, self.store, require_code_of_conduct=self.s.require_code_of_conduct
+            )
+            if not policy.allowed:
+                raise SafetyViolation(policy.reason)
+            validate_pr_description(title, body, list(changes), issue)
+            if self.store.prs_today() >= self.s.max_prs_per_day:
+                raise SafetyViolation("daily PR cap reached")
+            fork = await self.gh.ensure_fork(repo)
+            await self.gh.commit_files(fork["full_name"], base_sha, branch,
+                                       f"{title}\n\nFixes #{issue}", changes, create_branch=True,
+                                       policy_repo=repo)
+            me = await self.gh.me()
+            pr = await self.gh.create_pr(repo, f'{me["login"]}:{branch}', base, title, body)
+            log.info("[%s#%d] PR opened: %s", repo, issue, pr["html_url"])
+            self.store.update(repo, issue, status="pr_open", branch=branch, fork=fork["full_name"],
+                              pr_number=pr["number"], pr_url=pr["html_url"], approval_payload=None,
+                              note=summary[:300])
 
-    async def approve(self, task_id: str) -> None:
+    async def approve(self, task_id: str, *, auto_approved: bool = False) -> None:
         try:
             repo, issue_text = task_id.rsplit("#", 1)
             issue = int(issue_text)
@@ -178,7 +197,8 @@ class Orchestrator:
             body = build_pr_description(
                 repo=repo, issue=issue, issue_url=payload["issue_url"], issue_title=payload["issue_title"],
                 issue_body=payload["issue_body"], title=payload["title"], summary=payload["summary"],
-                paths=payload["paths"], model=self.s.model, human_approved=True, autonomous=False,
+                paths=payload["paths"], model=self.s.model,
+                human_approved=not auto_approved, autonomous=auto_approved,
             )
             await self._publish_new_pr(repo, issue, payload["base_branch"], payload["base_sha"],
                                        payload["branch"], payload["title"], body,

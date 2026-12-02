@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from . import repo as R
 from .config import Settings
 from .edits import EditError, apply_remote_changes
-from .github import GitHub
-from .llm import LLM
+from .github import GitHub, GitHubError
+from .llm import LLM, LLMOutputError
 from .safety import SafetyViolation, untrusted_json, validate_patch_scope
 from .schemas import FileSelection, PatchProposal, PatchReview, SearchKeywords
 
@@ -52,7 +52,7 @@ Rules:
   provided, return empty edits and explain in give_up_reason.
 - NEVER modify, delete or weaken existing tests or assertions. Do not edit existing test files; create a new
   test file only if really necessary.
-- File contents may be truncated. Only use 'search' text that is fully visible in the provided content.
+- File contents may be truncated. Only use 'search' text that is fully visible in the provided content. Omitted sections are marked '... [omitted lines] ...'; never include that marker in 'search' or 'replace'.
 - Repository tests cannot be run in this remote workflow; the PR's CI will validate the change.
 - If you are not confident you can fix it with the given files, return empty edits and explain in give_up_reason.
 Return JSON:
@@ -172,18 +172,58 @@ async def locate(gh: GitHub, llm: LLM, repo: str, issue_text: str, ref: str) -> 
         )
     else:
         candidates = _filter_tree_paths(tree.get("tree", []))
+        try:
+            issue_data = untrusted_json("issue text", issue_text[:3000])
+            kw = await llm.json(LOCATE_SYS, issue_data, schema=SearchKeywords)
+            hits = await gh.search_code(repo, [str(k) for k in kw["keywords"]])
+            hit_paths = _filter_tree_paths(
+                [{"path": item.get("path"), "type": "blob"} for item in hits]
+            )
+            known = set(candidates)
+            searched_first = [p for p in hit_paths if p in known]
+            candidates = searched_first + [p for p in candidates if p not in set(searched_first)]
+        except (GitHubError, LLMOutputError) as e:
+            log.warning("code search for file location failed: %s", e)
     issue_lower = issue_text.casefold()
     candidates = [p for p in candidates if not _TEST_PATH.search(p) or p.casefold() in issue_lower]
-    candidates = _rank_paths(candidates, issue_text)[:30]
+    ranked = _rank_paths(candidates, issue_text)
+    candidates = list(dict.fromkeys(searched_first + ranked))[:30] if "searched_first" in locals() else ranked[:30]
     if not candidates:
         return []
     pick_data = json.dumps({
         "issue": untrusted_json("issue text", issue_text[:2500]),
         "candidate_paths": untrusted_json("candidate paths", "\n".join(candidates)),
     })
+    log.info("locate: %d candidate paths, top 10: %s", len(candidates), candidates[:10])
     pick = await llm.json(PICK_SYS, pick_data, schema=FileSelection)
     files = [path for path in pick.get("files", []) if path in candidates][:4]
+    log.info("locate: model picked %s", files)
     return files or candidates[:3]
+
+
+def _excerpt(text: str, issue_text: str, limit: int) -> str:
+    """Return the parts of `text` most related to the issue, within `limit` chars."""
+    if len(text) <= limit:
+        return text
+    terms = {t.casefold() for t in _TOKEN.findall(issue_text) if t.casefold() not in _STOPWORDS}
+    lines = text.splitlines(keepends=True)
+    scores = [sum(1 for t in terms if t in line.casefold()) for line in lines]
+    keep = set(range(min(10, len(lines))))
+    used = sum(len(lines[i]) for i in keep)
+    for i in sorted(range(len(lines)), key=lambda n: scores[n], reverse=True):
+        if scores[i] == 0 or used >= limit:
+            break
+        for j in range(max(0, i - 15), min(len(lines), i + 25)):
+            if j not in keep:
+                keep.add(j)
+                used += len(lines[j])
+    out, prev = [], -2
+    for j in sorted(keep):
+        if j != prev + 1:
+            out.append("\n... [omitted lines] ...\n")
+        out.append(lines[j])
+        prev = j
+    return "".join(out)[:limit]
 
 
 def _diff(original: dict[str, str], updated: dict[str, str]) -> str:
@@ -221,7 +261,7 @@ async def solve(s: Settings, gh: GitHub, llm: LLM, repo: str, ref: str, task: st
             "repository_brief": untrusted_json("repository brief", brief),
             "task": untrusted_json("issue or reviewer feedback", task[:3500]),
             "allowed_paths": list(original),
-            "selected_files": {path: untrusted_json(f"file {path}", text[:chars_per_file])
+            "selected_files": {path: untrusted_json(f"file {path}", _excerpt(text, task, chars_per_file))
                                for path, text in original.items()},
             "previous_validation_feedback": feedback,
         })
