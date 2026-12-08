@@ -34,7 +34,10 @@ class Orchestrator:
         self._pr_publish_lock = asyncio.Lock()
 
     async def close(self):
-        await self.gh.close()
+        try:
+            await self.gh.close()
+        finally:
+            await self.llm.close()
 
     async def agent(self, c: Candidate) -> None:
         s, repo, n = self.s, c.repo, c.number
@@ -121,6 +124,10 @@ class Orchestrator:
                          tag, repo, n)
                 return
             await self._publish_new_pr(repo, n, base, ref, branch, res.pr_title, body, res.changes, res.summary)
+        except asyncio.CancelledError:
+            log.info("%s interrupted; task is available for retry", tag)
+            self.store.update(repo, n, status="failed", note="cancelled before completion; eligible for retry")
+            raise
         except LLMRateLimitError as e:
             retry_at = time.time() + RATE_LIMIT_RETRY_DELAY_SECONDS
             log.warning("%s rate limited; retry available after %.0f", tag, retry_at)

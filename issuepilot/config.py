@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -32,13 +32,10 @@ class Settings(BaseSettings):
     )
 
     github_token: str = Field(default="", validation_alias="GITHUB_TOKEN")
-    groq_api_key: str = Field(default="", validation_alias="GROQ_API_KEY")
-    model: str = Field(default="llama-3.1-8b-instant", validation_alias="GROQ_MODEL")
+    gemini_api_key: str = Field(default="", validation_alias="GEMINI_API_KEY")
+    model: str = Field(default="gemini-3.8-flash", validation_alias="GEMINI_MODEL")
     review_model: str = Field(default="", validation_alias="REVIEW_MODEL")
     json_max_tokens: int = Field(default=2000, ge=1500, le=8000, validation_alias="JSON_MAX_TOKENS")
-    reasoning_effort: Literal["low", "medium", "high"] = Field(
-        default="low", validation_alias="REASONING_EFFORT"
-    )
     llm_tokens_per_minute: int = Field(
         default=20000, ge=1000, validation_alias="LLM_TOKENS_PER_MINUTE"
     )
@@ -78,7 +75,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def require_model_name(self) -> Settings:
         if not self.model.strip():
-            raise ValueError("GROQ_MODEL must not be empty")
+            raise ValueError("GEMINI_MODEL must not be empty")
         return self
 
     @classmethod
@@ -93,9 +90,18 @@ class Settings(BaseSettings):
 
     def validate_credentials(self) -> None:
         missing = [name for name, value in (("GITHUB_TOKEN", self.github_token),
-                                             ("GROQ_API_KEY", self.groq_api_key)) if not value]
+                                             ("GEMINI_API_KEY", self.gemini_api_key)) if not value]
         if missing:
             raise SystemExit(f"Missing env vars: {', '.join(missing)} (copy .env.example to .env)")
 
     def validate_settings(self) -> None:
         self.validate_credentials()
+        self.validate_model()
+
+    def validate_model(self) -> None:
+        model = self.model.strip()
+        if not model.startswith(("gemini-", "models/gemini-")):
+            raise SystemExit(
+                "GEMINI_MODEL must be a Gemini model ID (for example, gemini-3.8-flash); "
+                "put the API key in GEMINI_API_KEY."
+            )

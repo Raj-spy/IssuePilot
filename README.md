@@ -17,7 +17,7 @@ flowchart TD
     Settings --> Store[(SQLite task and feedback state)]
     Orchestrator --> Discovery[Issue discovery]
     Discovery --> GitHub[GitHub REST API]
-    Discovery --> LLM[Groq LLM API]
+    Discovery --> LLM[Gemini API]
     Orchestrator --> Workers[Bounded issue workers]
     Workers --> Store
     Workers --> GitHub
@@ -50,7 +50,7 @@ flowchart TD
 | Fixer | Builds a repository brief, searches for candidate files, asks the LLM for a JSON patch, applies it in memory, runs deterministic scope checks, and asks for an adversarial review. |
 | SQLite store | Tracks issue claims, task status, pending approval payloads, PR metadata, review rounds, and feedback already processed. |
 | Review processor | Polls open PRs, triages new feedback, and stages follow-up commits or text responses for approval by default. |
-| Groq client | Sends discovery, patch, PR-description, and review-triage requests to the configured model. |
+| Gemini client | Sends discovery, patch, PR-description, and review-triage requests to the configured Gemini model. |
 
 ### Issue-to-PR flow
 
@@ -61,7 +61,7 @@ sequenceDiagram
     participant Agent as Orchestrator / agent
     participant DB as SQLite
     participant GH as GitHub API
-    participant LLM as Groq
+    participant LLM as Gemini API
     participant CI as Repository CI
 
     User->>CLI: fix OWNER/REPO ISSUE
@@ -114,7 +114,7 @@ and YAML checks on changed content. Other checks and the repository's full test 
 
 ## Setup
 
-Requirements: Python 3.11+, a GitHub token, and a Groq API key.
+Requirements: Python 3.11+, a GitHub token, and a Gemini API key.
 
 In PowerShell:
 
@@ -127,7 +127,7 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
-Set `GITHUB_TOKEN` and `GROQ_API_KEY` in `.env`. The token needs permission to read the target repository and to create
+Set `GITHUB_TOKEN` and `GEMINI_API_KEY` in `.env`. The token needs permission to read the target repository and to create
 commits on a fork and open pull requests. Keep `.env` private and never commit credentials.
 
 IssuePilot also reads developer skills, topics, repository seeds, labels, and blocklists from [profile.yaml](./profile.yaml).
@@ -167,8 +167,8 @@ defaults are in [profile.yaml](./profile.yaml).
 | Variable | Default | Description |
 |---|---:|---|
 | `GITHUB_TOKEN` | — | GitHub API authentication. Required except for `status`. |
-| `GROQ_API_KEY` | — | Groq API authentication. Required except for `status`. |
-| `GROQ_MODEL` | `llama-3.1-8b-instant` | Model used for discovery and agent decisions. |
+| `GEMINI_API_KEY` | — | Gemini Developer API authentication. Required except for `status`. |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Gemini model used for discovery and agent decisions. |
 | `DRY_RUN` | `true` | When true, save a diff without creating a fork branch or PR. |
 | `APPROVAL_REQUIRED` | `true` | Stage proposed PRs and reviewer actions for a human `approve` command. |
 | `REQUIRE_CODE_OF_CONDUCT` | `false` | Require a CODE_OF_CONDUCT document in addition to the repository's contribution policy. |
@@ -179,6 +179,7 @@ defaults are in [profile.yaml](./profile.yaml).
 | `MAX_FIX_ATTEMPTS` | `3` | Patch-generation and validation attempts per task. |
 | `MAX_REVIEW_ROUNDS` | `5` | Maximum automatic code-update rounds per PR. |
 | `MAX_CONTEXT_CHARS` | `24000` | Approximate character budget for selected file contents. |
+| `LLM_TOKENS_PER_MINUTE` | `20000` | Local pacing budget; set it within the quota for your Gemini model and account. |
 | `RUN_TESTS` | `false` | Deprecated in remote mode; repository tests are not run locally. |
 | `WORKSPACE` | `./workspace` | Local output directory for dry-run diffs. |
 | `DB_PATH` | `./issuepilot.db` | SQLite state database. |
@@ -228,7 +229,7 @@ Current behavior to be aware of:
   for supported file syntax before commit.
 - No repository code is executed locally. CI may still run code in the pull request according to the target repository's
   workflow configuration; review the target's contribution policy and CI before enabling live mode.
-- GitHub and Groq rate limits can make discovery or issue processing slow.
+- GitHub and Gemini rate limits can make discovery or issue processing slow.
 - Repository policy results are cached locally for 24 hours; discovery checks at most 8 repositories and scores at
   most 5 eligible issues per cycle by default. GitHub rate-limit responses pause and retry a bounded number of times;
   persistent limits stop the current cycle for a later retry instead of continuing to issue requests.

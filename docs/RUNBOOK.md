@@ -4,7 +4,7 @@ This runbook covers the current local prototype. Do not use unattended mode for 
 
 ## Initial setup
 
-1. Copy `.env.example` to `.env` and set `GITHUB_TOKEN` and `GROQ_API_KEY`.
+1. Copy `.env.example` to `.env` and set `GITHUB_TOKEN` and `GEMINI_API_KEY`.
 2. Keep `DRY_RUN=true`, `APPROVAL_REQUIRED=true`, and `WORKERS=1` while evaluating.
 3. Install dependencies and run the local test suite:
 

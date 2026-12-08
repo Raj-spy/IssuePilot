@@ -196,8 +196,40 @@ def test_llm_errors_map_to_retryable_or_abstained_status(tmp_path, monkeypatch, 
         assert task["next_retry_at"] is not None
 
 
+def test_cancellation_marks_task_failed_and_retryable(tmp_path, monkeypatch):
+    async def cancel_solve(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    instance = make_agent(tmp_path, monkeypatch, cancel_solve)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(instance.agent(candidate()))
+
+    task = instance.store.get("owner/repo", 12)
+    assert task["status"] == TaskStatus.FAILED
+    assert "eligible for retry" in task["note"]
+    assert instance.store.reset_for_retry("owner/repo", 12)
+
+
+def test_cli_exits_cleanly_on_keyboard_interrupt(monkeypatch):
+    settings = Settings(_env_file=None)
+    monkeypatch.setattr(cli.Settings, "load", lambda: settings)
+    monkeypatch.setattr("sys.argv", ["issuepilot", "status"])
+
+    def interrupt(coroutine):
+        coroutine.close()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.asyncio, "run", interrupt)
+
+    with pytest.raises(SystemExit) as exit_error:
+        cli.main()
+
+    assert exit_error.value.code == 130
+
+
 def test_live_cycle_requires_yes_live_before_starting(monkeypatch):
-    settings = Settings(_env_file=None, dry_run=False, github_token="test", groq_api_key="test")
+    settings = Settings(_env_file=None, dry_run=False, github_token="test", gemini_api_key="test")
     monkeypatch.setattr(cli.Settings, "load", lambda: settings)
     monkeypatch.setattr("sys.argv", ["issuepilot", "cycle"])
 
@@ -213,7 +245,7 @@ def test_live_cycle_requires_yes_live_before_starting(monkeypatch):
     ],
 )
 def test_retry_cli_dispatches_requested_retry_mode(monkeypatch, argv, expected):
-    settings = Settings(_env_file=None, github_token="test", groq_api_key="test")
+    settings = Settings(_env_file=None, github_token="test", gemini_api_key="test")
     calls = []
 
     class FakeOrchestrator:
@@ -239,7 +271,7 @@ def test_retry_cli_dispatches_requested_retry_mode(monkeypatch, argv, expected):
 
 
 def test_cli_reports_persistent_github_rate_limit_without_traceback(monkeypatch):
-    settings = Settings(_env_file=None, dry_run=True, github_token="test", groq_api_key="test")
+    settings = Settings(_env_file=None, dry_run=True, github_token="test", gemini_api_key="test")
     closed = []
 
     class RateLimitedOrchestrator:

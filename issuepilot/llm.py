@@ -1,4 +1,4 @@
-"""Groq client wrapper with bounded retries, structured output validation, and token pacing."""
+"""Gemini client wrapper with bounded retries, structured output validation, and token pacing."""
 from __future__ import annotations
 
 import asyncio
@@ -9,9 +9,11 @@ import re
 import time
 from collections import deque
 from email.utils import parsedate_to_datetime
-from typing import Any, Literal, NotRequired, TypedDict, TypeVar
+from typing import Any, TypeVar
 
-from groq import APIStatusError, AsyncGroq, RateLimitError
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError
 from pydantic import BaseModel, ValidationError
 
 from .config import Settings
@@ -21,16 +23,12 @@ log = logging.getLogger("llm")
 T = TypeVar("T", bound=BaseModel)
 
 
-class ReasoningOptions(TypedDict):
-    reasoning_effort: NotRequired[Literal["low", "medium", "high"]]
-
-
 class LLMOutputError(Exception):
     """Raised when the model repeatedly returns empty or invalid structured output."""
 
 
 class LLMRateLimitError(Exception):
-    """Raised after retrying a provider rate limit without success."""
+    """Raised after retrying a Gemini rate limit without success."""
 
 
 class TokenPerMinuteLimiter:
@@ -63,19 +61,25 @@ class TokenPerMinuteLimiter:
 
 
 class LLM:
-    """Thin Groq wrapper with shared rate limiting and strict JSON output handling."""
+    """Thin Gemini wrapper with shared rate limiting and strict JSON output handling."""
 
     JSON_ATTEMPTS = 4
     RATE_LIMIT_ATTEMPTS = 3
-    REQUEST_TIMEOUT_SECONDS = 60.0
+    REQUEST_TIMEOUT_SECONDS = 60
 
     def __init__(self, s: Settings, concurrency: int = 4):
-        self.client = AsyncGroq(api_key=s.groq_api_key, timeout=self.REQUEST_TIMEOUT_SECONDS)
+        client = genai.Client(
+            api_key=s.gemini_api_key,
+            http_options=types.HttpOptions(timeout=self.REQUEST_TIMEOUT_SECONDS * 1000),
+        )
+        self.client = client.aio
         self.model = s.model
-        self.reasoning_effort = s.reasoning_effort
         self.json_max_tokens = s.json_max_tokens
         self.sem = asyncio.Semaphore(concurrency)
         self.token_limiter = TokenPerMinuteLimiter(s.llm_tokens_per_minute)
+
+    async def close(self) -> None:
+        await self.client.aclose()
 
     async def chat(
         self,
@@ -88,51 +92,40 @@ class LLM:
         model: str | None = None,
     ) -> str:
         selected_model = model or self.model
-        supports_reasoning_effort = selected_model.startswith("openai/gpt-oss")
-        requested_tokens = max_tokens + (2000 if supports_reasoning_effort else 0)
         estimated_prompt_tokens = (len(system) + len(user) + 3) // 4
-        reservation = estimated_prompt_tokens + requested_tokens
-        reasoning_options: ReasoningOptions = {}
-        if supports_reasoning_effort:
-            reasoning_options["reasoning_effort"] = self.reasoning_effort
-        last_rate_limit: APIStatusError | None = None
-
-        # Only send response_format when JSON mode is on (don't send None).
-        extra: dict[str, Any] = {}
+        config_values: dict[str, Any] = {
+            "system_instruction": system,
+            "temperature": temperature,
+            "max_output_tokens": max_tokens,
+        }
         if json_mode:
-            extra["response_format"] = {"type": "json_object"}
+            config_values["response_mime_type"] = "application/json"
+        config = types.GenerateContentConfig(**config_values)
+        last_rate_limit: APIError | None = None
 
         for attempt in range(self.RATE_LIMIT_ATTEMPTS):
+            reservation = estimated_prompt_tokens + max_tokens
             await self.token_limiter.acquire(reservation)
             try:
                 async with self.sem:
-                    response = await self.client.chat.completions.create(
+                    response = await self.client.models.generate_content(
                         model=selected_model,
-                        temperature=temperature,
-                        max_tokens=requested_tokens,
-                        messages=[
-                            {"role": "system", "content": system},
-                            {"role": "user", "content": user},
-                        ],
-                        timeout=self.REQUEST_TIMEOUT_SECONDS,
-                        **extra,
-                        **reasoning_options,
+                        contents=user,
+                        config=config,
                     )
-                return response.choices[0].message.content or ""
-            except RateLimitError as exc:
-                last_rate_limit = exc
-            except APIStatusError as exc:
-                if exc.status_code != 429:
+                return response.text or ""
+            except APIError as exc:
+                if exc.code != 429:
                     raise
                 last_rate_limit = exc
 
             if attempt + 1 < self.RATE_LIMIT_ATTEMPTS:
                 delay = _retry_delay(last_rate_limit, attempt)
-                log.warning("Groq rate limited; retrying in %.2fs", delay)
+                log.warning("Gemini rate limited; retrying in %.2fs", delay)
                 await asyncio.sleep(delay)
 
         raise LLMRateLimitError(
-            f"Groq rate limit persisted after {self.RATE_LIMIT_ATTEMPTS} attempts"
+            f"Gemini rate limit persisted after {self.RATE_LIMIT_ATTEMPTS} attempts"
         ) from last_rate_limit
 
     async def json(
@@ -163,26 +156,14 @@ class LLM:
                 )
             # Last two attempts: JSON mode off, we parse the JSON out of plain text.
             use_json_mode = attempt < self.JSON_ATTEMPTS - 2
-            try:
-                raw = await self.chat(
-                    prompt_system + corrective_instruction,
-                    user,
-                    json_mode=use_json_mode,
-                    model=model,
-                    max_tokens=output_budget,
-                    temperature=temperature if attempt == 0 else min(0.5, temperature + 0.15 * attempt),
-                )
-            except APIStatusError as exc:
-                if not _is_retryable_400(exc):
-                    raise
-                last_error = (
-                    "model attempted a tool call instead of returning JSON"
-                    if "tool_use_failed" in str(exc).casefold()
-                    else "model returned empty or invalid JSON"
-                )
-                log.warning("LLM 400 (%s); retry %d/%d", last_error, attempt + 1, self.JSON_ATTEMPTS)
-                await asyncio.sleep(1.0)
-                continue
+            raw = await self.chat(
+                prompt_system + corrective_instruction,
+                user,
+                json_mode=use_json_mode,
+                model=model,
+                max_tokens=output_budget,
+                temperature=temperature if attempt == 0 else min(0.5, temperature + 0.15 * attempt),
+            )
             try:
                 if not raw.strip():
                     raise ValueError("model returned empty content")
@@ -196,24 +177,9 @@ class LLM:
         )
 
 
-def _is_retryable_400(error: APIStatusError) -> bool:
-    """400s we can safely retry: the model called a tool, or Groq's JSON validation failed."""
-    if error.status_code != 400:
-        return False
-    body = error.body
-    if isinstance(body, dict):
-        detail = body.get("error")
-        if isinstance(detail, dict) and detail.get("code") in {
-            "tool_use_failed",
-            "json_validate_failed",
-        }:
-            return True
-    text = str(error).casefold()
-    return "tool_use_failed" in text or "json_validate_failed" in text
-
-
-def _retry_delay(error: APIStatusError | None, attempt: int) -> float:
-    headers = error.response.headers if error is not None else {}
+def _retry_delay(error: APIError | None, attempt: int) -> float:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {})
     retry_after = headers.get("retry-after")
     exponential_backoff = min(60.0, 2.0**attempt)
     if retry_after:

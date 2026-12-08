@@ -54,7 +54,8 @@ def main() -> None:
     mode = "DRY RUN (no GitHub writes)" if s.dry_run else (
         "LIVE (allowlist + approval gates apply; PRs are not automatic)"
     )
-    print(f"[mode] {mode} | model={s.model} | workers={s.workers}")
+    model_label = s.model if s.model.strip().startswith(("gemini-", "models/gemini-")) else "<invalid>"
+    print(f"[mode] {mode} | model={model_label} | workers={s.workers}")
     if not s.dry_run and a.cmd in {"cycle", "run"}:
         print("[safety] Live discovery acknowledged with --yes-live; repository allowlist and approval gates still apply.")
 
@@ -91,7 +92,10 @@ def main() -> None:
         finally:
             await o.close()
 
-    asyncio.run(go())
+    try:
+        asyncio.run(go())
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
 
 
 if __name__ == "__main__":
